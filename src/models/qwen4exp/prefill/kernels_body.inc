@@ -1085,11 +1085,20 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
         static uint16_t* scratch = nullptr;
         static size_t scratch_n = 0;
         if (need > scratch_n) {
-            if (scratch != nullptr) cudaFree(scratch);
+            if (scratch != nullptr) {
+                const cudaError_t e = cudaFree(scratch);
+                if (e != cudaSuccess) {
+                    basalt::log::error("basalt", "f8_up_mix: releasing the scratch: %s", cudaGetErrorString(e));
+                    std::exit(1);
+                }
+            }
             scratch = nullptr;
-            check("f8_up_mix scratch free");
-            cudaMalloc(&scratch, need * sizeof(uint16_t));
-            check("f8_up_mix scratch alloc");
+            const cudaError_t e = cudaMalloc(&scratch, need * sizeof(uint16_t));
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "f8_up_mix: %zu KiB of scratch: %s", (size_t) (need * sizeof(uint16_t) / 1024),
+                                   cudaGetErrorString(e));
+                std::exit(1);
+            }
             scratch_n = need;
         }
         uint16_t* lo16 = scratch;
