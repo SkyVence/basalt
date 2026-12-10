@@ -5,6 +5,8 @@
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
 #include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <type_traits>
 
@@ -102,6 +104,7 @@ __global__ __launch_bounds__(Threads, 2) void fp8_a8_quantize_kernel(const In* _
     if (tid == 0) scales[token] = scale;
 }
 
+#if BASALT_CUDA_CC >= 90
 struct LinearF32Output {
     float* data;
     std::int32_t rows;
@@ -205,5 +208,140 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
 }
+
+#else
+}  // namespace
+
+// ---- Ampere (sm_86): the same product without TMA or FP8 tensor cores -------------------------------
+// The E4M3 codes decode with CUDA's software conversion and the dot runs on the FP32 units: a warp a row, one
+// code a lane, the products in FP32 and the row scales in the epilogue.  Slow next to the Blackwell tile, but the
+// same values to within the MMA's FP32 accumulation, and this path is only the hyper-connection's down projection.
+namespace {
+
+__device__ __forceinline__ float f8_value(std::uint8_t code) {
+    return __half2float(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3));
+}
+__device__ __forceinline__ float bf16_value(std::uint16_t bits) { return __uint_as_float((std::uint32_t) bits << 16); }
+__device__ __forceinline__ std::uint16_t bf16_bits(float v) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+// the warp's dot product of two k-long E4M3 rows, broadcast to every lane
+__device__ __forceinline__ float warp_dot(const std::uint8_t* __restrict__ a, const std::uint8_t* __restrict__ b, int k,
+                                          int lane) {
+    float s = 0.0f;
+    for (int i = lane; i < k; i += 32) s = fmaf(f8_value(a[i]), f8_value(b[i]), s);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+    return __shfl_sync(0xffffffffu, s, 0);
+}
+
+template <bool Bf16>
+__global__ void f8_linear_kernel(const std::uint8_t* __restrict__ x, const float* __restrict__ x_scales,
+                                 const std::uint8_t* __restrict__ w, const std::uint16_t* __restrict__ w_scales,
+                                 void* __restrict__ y, int rows, int k) {
+    const int warps = (int) blockDim.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int row = (int) blockIdx.x * warps + ((int) threadIdx.x >> 5);
+    const int token = (int) blockIdx.y;
+    if (row >= rows) return;
+    const float d = warp_dot(x + (std::int64_t) token * k, w + (std::int64_t) row * k, k, lane);
+    if (lane != 0) return;
+    const float v = d * x_scales[token] * bf16_value(w_scales[row]);
+    if constexpr (Bf16)
+        reinterpret_cast<std::uint16_t*>(y)[(std::int64_t) token * rows + row] = bf16_bits(v);
+    else
+        reinterpret_cast<float*>(y)[(std::int64_t) token * rows + row] = v;
+}
+
+// the gate rows then the up rows (width each); y[token][j] = BF16(silu(gate_j) * up_j)
+__global__ void f8_swiglu_kernel(const std::uint8_t* __restrict__ x, const float* __restrict__ x_scales,
+                                 const std::uint8_t* __restrict__ w, const std::uint16_t* __restrict__ w_scales,
+                                 std::uint16_t* __restrict__ y, int width, int k) {
+    const int warps = (int) blockDim.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int j = (int) blockIdx.x * warps + ((int) threadIdx.x >> 5);
+    const int token = (int) blockIdx.y;
+    if (j >= width) return;
+    const std::uint8_t* xrow = x + (std::int64_t) token * k;
+    const float g = warp_dot(xrow, w + (std::int64_t) j * k, k, lane) * x_scales[token] * bf16_value(w_scales[j]);
+    const float u = warp_dot(xrow, w + (std::int64_t) (width + j) * k, k, lane) * x_scales[token] *
+                    bf16_value(w_scales[width + j]);
+    if (lane != 0) return;
+    const float s = g / (1.0f + __expf(-g));
+    y[(std::int64_t) token * width + j] = bf16_bits(s * u);
+}
+
+__global__ void f8_shared_down_kernel(const std::uint8_t* __restrict__ x, const float* __restrict__ x_scales,
+                                      const std::uint8_t* __restrict__ w, const std::uint16_t* __restrict__ w_scales,
+                                      const float* __restrict__ beta, const float* __restrict__ routed,
+                                      float* __restrict__ y, int rows, int k) {
+    const int warps = (int) blockDim.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int row = (int) blockIdx.x * warps + ((int) threadIdx.x >> 5);
+    const int token = (int) blockIdx.y;
+    if (row >= rows) return;
+    const float d = warp_dot(x + (std::int64_t) token * k, w + (std::int64_t) row * k, k, lane);
+    if (lane != 0) return;
+    const std::int64_t index = (std::int64_t) token * rows + row;
+    const float local = routed != nullptr ? routed[index] : 0.0f;
+    y[index] = fmaf(beta[token], d * x_scales[token] * bf16_value(w_scales[row]), local);
+}
+
+void check_ampere(const Fp8A8Gemm& g) {
+    if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
+        g.k % 128 != 0 || g.rows % 64 != 0) {
+        basalt::log::error("basalt", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
+        std::abort();
+    }
+}
+constexpr int kWarpsPerBlock = 8;
+
+}  // namespace
+
+void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
+    fp8_a8_quantize_kernel<__nv_bfloat16, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x), k, codes, scales);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
+    fp8_a8_quantize_kernel<float, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(x, k, codes, scales);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
+    check_ampere(g);
+    const dim3 grid((unsigned) ((g.rows + kWarpsPerBlock - 1) / kWarpsPerBlock), (unsigned) g.tokens);
+    f8_linear_kernel<true><<<grid, 32 * kWarpsPerBlock, 0, (cudaStream_t) stream>>>(g.x, g.x_scales, g.w, g.w_scales, y,
+                                                                                    g.rows, g.k);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
+    check_ampere(g);
+    const dim3 grid((unsigned) ((g.rows + kWarpsPerBlock - 1) / kWarpsPerBlock), (unsigned) g.tokens);
+    f8_linear_kernel<false><<<grid, 32 * kWarpsPerBlock, 0, (cudaStream_t) stream>>>(g.x, g.x_scales, g.w, g.w_scales, y,
+                                                                                     g.rows, g.k);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
+    check_ampere(g);
+    const int width = g.rows / 2;
+    const dim3 grid((unsigned) ((width + kWarpsPerBlock - 1) / kWarpsPerBlock), (unsigned) g.tokens);
+    f8_swiglu_kernel<<<grid, 32 * kWarpsPerBlock, 0, (cudaStream_t) stream>>>(g.x, g.x_scales, g.w, g.w_scales, y, width,
+                                                                             g.k);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream) {
+    check_ampere(g);
+    const dim3 grid((unsigned) ((g.rows + kWarpsPerBlock - 1) / kWarpsPerBlock), (unsigned) g.tokens);
+    f8_shared_down_kernel<<<grid, 32 * kWarpsPerBlock, 0, (cudaStream_t) stream>>>(g.x, g.x_scales, g.w, g.w_scales, beta,
+                                                                                  routed, y, g.rows, g.k);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+#endif
 
 }  // namespace basalt::kernels
