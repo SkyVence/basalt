@@ -278,10 +278,17 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    // FP8 tensor cores arrive with sm_89; on Ampere gr_up_mix_q_t<true> takes the BF16 fallback below instead of
+    // launching this kernel, so this body is never reached there.  It only has to compile.
+    (void) a; (void) b0; (void) b1;
+    for (int e = 0; e < 4; ++e) d[e] = 0.0f;
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
 template <bool F8>
@@ -1028,6 +1035,20 @@ void gr_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const flo
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     gr_mix_r_t(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
 }
+#if BASALT_CUDA_CC < 90
+// The E4M3 rows of hc_fp8 as BF16 with the row's BF16 scale folded in: the operand the BF16 tensor cores take where
+// Ampere has no FP8 MMA.  Two codes per thread is the whole of it; the product itself is gr_up_mix's.
+__global__ void f8_rows_bf16_kernel(const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws,
+                                    uint16_t* __restrict__ out, int64_t n_rows, int64_t n_cols) {
+    const int64_t row = blockIdx.y;
+    const float s = bfv(ws[row]);
+    for (int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; k < n_cols;
+         k += (int64_t) gridDim.x * blockDim.x) {
+        const float v = __half2float(__nv_cvt_fp8_to_halfraw(wq[row * n_cols + k], __NV_E4M3)) * s;
+        out[row * n_cols + k] = bf(v);
+    }
+}
+#endif
 template <class RT>
 bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const float* rs, const float* w_norm,
                  float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -1055,6 +1076,33 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
                    const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
                    void* stream) {
     if (T <= 0) return;
+#if BASALT_CUDA_CC < 90
+    // No FP8 tensor cores below sm_89.  The product is the same one gr_up_mix's BF16 kernel computes: decode the
+    // E4M3 rows once per call with their BF16 row scale folded in, take gr_silu's BF16 rows, and run the BF16 MMA.
+    if constexpr (F8) {
+        const cudaStream_t s = (cudaStream_t) stream;
+        const size_t need = (size_t) T * LR + (size_t) D * LR;
+        static uint16_t* scratch = nullptr;
+        static size_t scratch_n = 0;
+        if (need > scratch_n) {
+            if (scratch != nullptr) cudaFree(scratch);
+            scratch = nullptr;
+            check("f8_up_mix scratch free");
+            cudaMalloc(&scratch, need * sizeof(uint16_t));
+            check("f8_up_mix scratch alloc");
+            scratch_n = need;
+        }
+        uint16_t* lo16 = scratch;
+        uint16_t* w16 = scratch + (size_t) T * LR;
+        gr_silu_kernel<<<blocks_for(T * LR), 256, 0, s>>>(lo, lo16, nullptr, T * LR);
+        check("gr_silu");
+        f8_rows_bf16_kernel<<<dim3(8, (unsigned) D), 256, 0, s>>>(reinterpret_cast<const uint8_t*>(wq),
+                                                                  reinterpret_cast<const uint16_t*>(ws), w16, D, LR);
+        check("f8_rows_bf16");
+        gr_up_mix_t(lo16, w16, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, nullptr);
+        return;
+    }
+#endif
     gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
