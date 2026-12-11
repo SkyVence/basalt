@@ -95,7 +95,15 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     unsigned d;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+#else
+    // bf16 arithmetic is sm_90: below it the product goes through f32 (exact for these operands) and rounds once
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+    const __nv_bfloat162 r = __floats2bfloat162_rn(fa.x * fb.x, fa.y * fb.y);
+    d = *reinterpret_cast<const unsigned*>(&r);
+#endif
     return d;
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
