@@ -80,6 +80,10 @@ struct Args {
     Seg seg[MAX_SEG];
     const float* a_scale;
     int nseg, ntok, tok_tiles, k_tiles, epi;
+    // the sm_86 fallback reads the codes by pointer (no tensor maps)
+    const void* x;
+    const void* w[MAX_SEG];
+    int64_t w_cols;
 };
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -132,9 +136,174 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
 // byte offset of (row, logical byte) in a 128-byte-row tile the TMA wrote with the 128-byte swizzle
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
+// ---- sm_86 (Ampere) fallback: no TMA, no mbarrier transaction counts, no setmaxnreg.  The E4M3 tiles come in by
+// cp.async (double buffered), the consumers meet at __syncthreads, and the dequantized operands go through the f16
+// mma.sync (m16n8k16, f32 accumulate).  E4M3's 3-bit significand is exact in f16: h = (s << 15) | ((x & 0x7f) << 7) is
+// the value / 256 (subnormals included), so the pair below carries value / 256 exactly for every code but NaN, and the
+// epilogue folds the 65536 back into the weight scale (a power of two, so no rounding of its own).
+constexpr int SBT = 128, SBR = 128;   // the fallback's tile: 128 tokens, 128 weight rows
+constexpr int SWT = 2, SWR = 4;      // 2 (tokens) x 4 (rows) warps
+constexpr int SNT = SWT * SWR * 32;
+constexpr int SWTOK = SBT / SWT, SWROW = SBR / SWR;
+constexpr int SMT = SWTOK / 16, SMR = SWROW / 8;
+constexpr int SBK = 64;              // K per stage
+constexpr int SSTRIDE = SBK + 16;
+constexpr int SSMEM = 2 * (SBT + SBR) * SSTRIDE;
+constexpr float kF8Fold = 65536.0f;   // both operands arrive as value / 256, so the products are the values / 65536
+
+__device__ __forceinline__ unsigned ssu(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void scp16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(ssu(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void scp16z(void* dst, const void* src, int n) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ssu(dst)), "l"(src), "r"(n) : "memory");
+}
+__device__ __forceinline__ void scp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N> __device__ __forceinline__ void scp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+
+// two E4M3 codes (little endian, 16 bits) as two f16 halves of the value / 256
+__device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
+    const uint32_t lo = ((w & 0x00000080u) << 8) | ((w & 0x0000007Fu) << 7);
+    const uint32_t hi = (w & 0x00008000u) | ((w & 0x00007F00u) >> 1);
+    return lo | (hi << 16);
+}
+__device__ __forceinline__ void mma_f16_k16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                            uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <bool BF16>
+__device__ __forceinline__ void gemm_sm86(const Args& p) {
+    extern __shared__ __align__(1024) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + 2 * SBT * SSTRIDE;
+    const int row_tile = (int) blockIdx.x / p.tok_tiles;
+    const int tok_tile = (int) blockIdx.x - row_tile * p.tok_tiles;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (row_tile >= p.seg[i].tile0) si = i;
+    const Seg sg = p.seg[si];
+    const int row0 = (row_tile - sg.tile0) * SBR;
+    const int tok0 = tok_tile * SBT;
+    const int64_t k = p.w_cols;
+    const auto* x_codes = static_cast<const uint8_t*>(p.x);
+    const auto* w_codes = static_cast<const uint8_t*>(p.w[si]);
+    const int thread = (int) threadIdx.x, lane = thread & 31, warp = thread >> 5;
+    const int wtk = warp / SWR, wrw = warp % SWR;
+
+    const auto stage = [&](int slot, int kt) {
+        const int64_t k0 = (int64_t) kt * SBK;
+        unsigned char* as = act + slot * SBT * SSTRIDE;
+        unsigned char* ws = wt + slot * SBR * SSTRIDE;
+        for (int task = thread; task < SBT * (SBK / 16); task += SNT) {
+            const int row = task / (SBK / 16), seg = task - row * (SBK / 16);
+            unsigned char* dst = as + row * SSTRIDE + seg * 16;
+            const int token = tok0 + row;
+            if (token < p.ntok) scp16(dst, x_codes + (int64_t) token * k + k0 + seg * 16);
+            else scp16z(dst, x_codes, 0);
+        }
+        for (int task = thread; task < SBR * (SBK / 16); task += SNT) {
+            const int row = task / (SBK / 16), seg = task - row * (SBK / 16);
+            unsigned char* dst = ws + row * SSTRIDE + seg * 16;
+            if (row0 + row < sg.rows) scp16(dst, w_codes + (int64_t) (row0 + row) * k + k0 + seg * 16);
+            else scp16z(dst, w_codes, 0);
+        }
+    };
+
+    const int j = lane & 3, g = lane >> 2;
+    float acc[SMT][SMR][4] = {};
+    const int k_stages = (int) (k / SBK);
+    stage(0, 0);
+    scp_commit();
+    for (int kt = 0; kt < k_stages; ++kt) {
+        if (kt + 1 < k_stages) {
+            stage((kt + 1) & 1, kt + 1);
+            scp_commit();
+            scp_wait<1>();
+        } else {
+            scp_wait<0>();
+        }
+        __syncthreads();
+        const unsigned char* as = act + (kt & 1) * SBT * SSTRIDE;
+        const unsigned char* ws = wt + (kt & 1) * SBR * SSTRIDE;
+#pragma unroll
+        for (int step = 0; step < SBK / 16; ++step) {
+            const int kb = step * 16;   // the in-stage byte offset of this k16 step
+            uint32_t af[SMT][4], bf[SMR][2];
+#pragma unroll
+            for (int mt = 0; mt < SMT; ++mt) {
+                const int r0 = wtk * SWTOK + mt * 16 + g, r1 = r0 + 8;
+                const uint8_t* p0 = as + r0 * SSTRIDE + kb + 2 * j;
+                const uint8_t* p1 = as + r1 * SSTRIDE + kb + 2 * j;
+                af[mt][0] = e4m3x2_half2(*reinterpret_cast<const uint16_t*>(p0));
+                af[mt][1] = e4m3x2_half2(*reinterpret_cast<const uint16_t*>(p1));
+                af[mt][2] = e4m3x2_half2(*reinterpret_cast<const uint16_t*>(p0 + 8));
+                af[mt][3] = e4m3x2_half2(*reinterpret_cast<const uint16_t*>(p1 + 8));
+            }
+#pragma unroll
+            for (int mr = 0; mr < SMR; ++mr) {
+                const int n = wrw * SWROW + mr * 8 + g;
+                const uint8_t* pb = ws + n * SSTRIDE + kb + 2 * j;
+                bf[mr][0] = e4m3x2_half2(*reinterpret_cast<const uint16_t*>(pb));
+                bf[mr][1] = e4m3x2_half2(*reinterpret_cast<const uint16_t*>(pb + 8));
+            }
+#pragma unroll
+            for (int mt = 0; mt < SMT; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < SMR; ++mr)
+                    mma_f16_k16(acc[mt][mr], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[mr][0], bf[mr][1]);
+        }
+        __syncthreads();
+    }
+
+    const float ws_scale = (sg.scale ? *sg.scale : 1.0f) * kF8Fold;
+    const bool add = p.epi == (int) Epilogue::Add || p.epi == (int) Epilogue::AddBf16;
+    const int c2 = 2 * (lane & 3);
+    const int r_off = wrw * SWROW + c2;
+#pragma unroll
+    for (int mt = 0; mt < SMT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + wtk * SWTOK + mt * 16 + g + h * 8;
+            if (tk >= p.ntok) continue;
+            const float as = __ldg(p.a_scale + tk);
+            #pragma unroll
+            for (int mr = 0; mr < SMR; ++mr) {
+                const int r = row0 + r_off + mr * 8;
+                if (r >= sg.rows) continue;
+                // rounded products, then the add: no contraction into an fma, as the TMA kernel does
+                float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws_scale),
+                                       __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws_scale));
+                if constexpr (BF16) {
+                    auto* out = reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(sg.dst) +
+                                                                  (int64_t) tk * sg.ld + r);
+                    if (add) {
+                        const float2 res = __bfloat1622float2(*out);
+                        v = make_float2(__fadd_rn(res.x, v.x), __fadd_rn(res.y, v.y));
+                    }
+                    *out = __floats2bfloat162_rn(v.x, v.y);
+                } else {
+                    float* orow = static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld;
+                    if (add) {
+                        const float2 res = __ldcg(reinterpret_cast<const float2*>(orow + r));
+                        v = make_float2(__fadd_rn(res.x, v.x), __fadd_rn(res.y, v.y));
+                    }
+                    *reinterpret_cast<float2*>(orow + r) = v;
+                }
+            }
+        }
+}
+
 // BF16: the outputs are BF16 (Store rounds the product, Add widens the BF16 residual, adds in fp32 and rounds once)
 template <bool BF16>
 __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    gemm_sm86<BF16>(p);
+    return;
+#else
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT_BYTES;
@@ -335,6 +504,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
                 }
             }
     }
+#endif  // sm_86 fallback / the TMA kernel
 }
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
@@ -492,6 +662,20 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     std::memcpy(out, &m, sizeof m);
 }
 
+int compute_capability() {
+    static std::atomic<int> n{0};
+    int v = n.load(std::memory_order_relaxed);
+    if (v == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev);
+        if (v <= 0) v = 1;
+        n.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+bool sm86_path() { return compute_capability() < 9; }
+
 // BF16 output rows [tokens][ld] of `rows` values as a 128-byte-swizzled map with boxes of one slab of a block's tile.
 void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld) {
     const EncodeFn f = encode_fn();
@@ -517,9 +701,11 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "prefill fp8: device %d out of range", dev); std::exit(1); }
+    const bool fallback = sm86_path();   // cp.async stages + the f16 mma: no tensor maps, no setmaxnreg
+    const int smem = fallback ? SSMEM : SMEM;
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gemm_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess ||
-            cudaFuncSetAttribute(gemm_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess) {
+        if (cudaFuncSetAttribute(gemm_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
+            cudaFuncSetAttribute(gemm_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
             basalt::log::error("basalt", "prefill fp8: shared-memory opt-in failed");
             std::exit(1);
         }
@@ -527,7 +713,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     }
     const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
     Args p{};
-    tmap(&p.tm[0], act, rows, w_cols, BT);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
@@ -538,21 +723,27 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                                (long long) w_cols, (long long) s.ld_dst);
             std::exit(1);
         }
-        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, BR);
-        if (bf16) tmap_out(&p.tm_out[i], s.dst, s.rows, rows, s.ld_dst);
+        if (!fallback) {
+            tmap(&p.tm[1 + i], s.w, s.rows, w_cols, BR);
+            if (bf16) tmap_out(&p.tm_out[i], s.dst, s.rows, rows, s.ld_dst);
+        }
+        p.w[i] = s.w;
         p.seg[i] = {s.w_scale, s.dst, s.ld_dst, (int) s.rows, tiles};
-        tiles += (int) ((s.rows + BR - 1) / BR);
+        const int br = fallback ? SBR : BR;
+        tiles += (int) ((s.rows + br - 1) / br);
     }
     p.a_scale = (const float*) ((const uint8_t*) act + scale_off(rows, w_cols));
     p.nseg = nseg;
     p.ntok = (int) rows;
-    p.tok_tiles = (int) ((rows + BT - 1) / BT);
+    p.x = act;
+    p.w_cols = w_cols;
+    p.tok_tiles = (int) ((rows + (fallback ? SBT : BT) - 1) / (fallback ? SBT : BT));
     p.k_tiles = (int) ((w_cols + BK - 1) / BK);   // a K tail past the tensor reads as zeros
     p.epi = (int) epi;
     if (bf16)
-        gemm_kernel<true><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
+        gemm_kernel<true><<<(unsigned) (tiles * p.tok_tiles), fallback ? SNT : NT, smem, (cudaStream_t) stream>>>(p);
     else
-        gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
+        gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), fallback ? SNT : NT, smem, (cudaStream_t) stream>>>(p);
     ck("gemm");
 }
 

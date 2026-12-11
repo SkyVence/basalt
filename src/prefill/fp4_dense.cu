@@ -114,12 +114,32 @@ __device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // sm_86 has no block-scaled FP4 MMA; the host refuses these products there (require_fp4 below).
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+#else
     constexpr unsigned short kId = 0;
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#endif  // sm_90 and up
+}
+
+// The E2M1 quantizer's rounding below sm_100 (the instruction's tie-breaking: see moe_fp4.cu's table).
+__device__ __forceinline__ unsigned e2m1_code(float v) {
+    const float a = fabsf(v);
+    unsigned q;
+    if (!(a > 0.25f)) q = 0;
+    else if (a < 0.75f) q = 1;
+    else if (a <= 1.25f) q = 2;
+    else if (a < 1.75f) q = 3;
+    else if (a <= 2.5f) q = 4;
+    else if (a < 3.5f) q = 5;
+    else q = 6;
+    return q | (v < 0.0f ? 8u : 0u);
 }
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
@@ -175,6 +195,11 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).
 template <bool SWIGLU, bool ADD, bool BF = false>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    (void) p;   // TMA, mbarrier transaction counts, setmaxnreg: Blackwell only (the host refuses it on sm_86)
+    __trap();
+    return;
+#else
     constexpr int branches = SWIGLU ? 2 : 1;
     constexpr int loaded_rows = kBR / branches;
     extern __shared__ __align__(128) unsigned char shared_bytes[];
@@ -466,6 +491,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#endif  // sm_86 fallback / the TMA kernel
 }
 
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
@@ -572,8 +598,13 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+            // the first source is the high nibble
+            c = (unsigned short) ((e2m1_code(v[2 * j + 1] * inv) << 4) | e2m1_code(v[2 * j] * inv));
+#else
             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                 : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+#endif
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
@@ -624,8 +655,25 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
+int compute_capability() {
+    int v = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev);
+    return v > 0 ? v : 1;
+}
+void require_fp4(const char* what) {
+    if (compute_capability() >= 9) return;
+    basalt::log::error("basalt",
+                       "fp4 dense: %s needs the block-scaled FP4 tensor cores (sm_90 or newer); this GPU is sm_%d0, and "
+                       "the sm_86 port carries the int8, Q8 and FP8 products only",
+                       what, compute_capability());
+    std::exit(1);
+}
+
 template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
+    require_fp4(SWIGLU ? "the SwiGLU product" : "an NVFP4 product");
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
     int dev = 0;

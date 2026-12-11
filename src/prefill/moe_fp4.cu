@@ -9,6 +9,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp4.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -53,12 +54,46 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // sm_86 (Ampere) has no block-scaled FP4 MMA.  The host refuses these products there (fp4_supported() below), so a
+    // launch that gets here is a mistake: trap rather than compute something else.
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+#else
     constexpr unsigned short kId = 0;
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#endif  // sm_90 and up
+}
+
+// The E2M1 quantizer's rounding.  sm_100 has cvt.rn.satfinite.e2m1x2.f32 (and CUDA's intrinsic compiles to it), so
+// older targets round through the format's own magnitudes, round to nearest even, saturating: E2M1 is
+// {0, .5, 1, 1.5, 2, 3, 4, 6}, and at each midpoint the even code wins (0.25 -> 0, 0.75 -> 1, 1.25 -> 1, 1.75 -> 2,
+// 2.5 -> 2, 3.5 -> 4, 5 -> 4).  The byte holds the high argument in its high nibble.
+__device__ __forceinline__ int e2m1_code(float x) {
+    const float a = fabsf(x);
+    int c = a <= 0.25f ? 0
+          : a < 0.75f ? 1
+          : a <= 1.25f ? 2
+          : a < 1.75f ? 3
+          : a <= 2.5f ? 4
+          : a < 3.5f ? 5
+          : a <= 5.0f ? 6
+          : 7;
+    if (signbit(x)) c |= 8;
+    return c;
+}
+__device__ __forceinline__ unsigned short cvt_e2m1x2(float hi, float lo) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned short c;
+    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }" : "=h"(c) : "f"(hi), "f"(lo));
+    return c;
+#else
+    return (unsigned short) ((e2m1_code(hi) << 4) | e2m1_code(lo));
+#endif
 }
 
 __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
@@ -141,9 +176,7 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
     w[0] = w[1] = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        unsigned short c;
-        asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-            : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+        const unsigned short c = cvt_e2m1x2(x[j + 8] * inv, x[j] * inv);
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -273,9 +306,7 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
             for (int j = 0; j < 16; ++j) v[j] *= inv;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                unsigned short c;
-                asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                    : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+                const unsigned short c = cvt_e2m1x2(v[j + 8], v[j]);
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }
@@ -1240,6 +1271,11 @@ __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.
 template <bool GATE>
 __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
                                                                   const __grid_constant__ Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    (void) maps; (void) a;   // TMA + mbarrier transaction counts: Blackwell only (the host refuses it on sm_86)
+    __trap();
+    return;
+#else
     using S = Shape<GATE>;
     const int row_tiles = a.rows / S::features;
     const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
@@ -1464,6 +1500,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             }
         }
     }
+#endif  // sm_86 fallback / the TMA kernel
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -1529,6 +1566,25 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
 }
 
 }  // namespace tma
+
+// The block-scaled FP4 / MXFP8 tensor cores are Hopper and up; the hosts below refuse these products on older GPUs.
+int compute_capability() {
+    int v = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev);
+    return v > 0 ? v : 1;
+}
+bool fp4_supported() { return compute_capability() >= 9; }
+void require_fp4(const char* what) {
+    if (fp4_supported()) return;
+    basalt::log::error("basalt",
+                       "prefill fp4: %s needs the block-scaled FP4 tensor cores (sm_90 or newer); this GPU is sm_%d0, and "
+                       "the sm_86 port carries the int8, Q8 and FP8 products only",
+                       what, compute_capability());
+    std::exit(1);
+}
+
 
 }  // namespace
 
@@ -1653,6 +1709,7 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
 }
 
 void run(const Product& p, void* stream) {
+    require_fp4("the grouped NVFP4 product");
     if (p.base || p.blobs) {   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return;
         if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
@@ -1715,6 +1772,7 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
 }
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
+    require_fp4("the grouped NVFP4 experts");
     const int kN = g.n_embd, kFF = g.ff;
     if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
@@ -1751,6 +1809,7 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 }
 
 void run_batch(const Batch& b, void* stream) {
+    require_fp4("the batched NVFP4 product");
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (b.n > kMaxBatch) {
         basalt::log::error("basalt", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);

@@ -6,6 +6,13 @@
 // and the blocks in one fixed order: their own bits, the same at every row count. The f16 tile design (weights as the M
 // side, a thread's k positions chosen so its code bytes are contiguous) is adapted from ingine-batch's batch/moe.cu
 // (Apache-2.0).
+//
+// NOT PORTED TO sm_86: expert_stream_stage's body needs cp.async.bulk (TMA) and mbarrier transaction counts, so below
+// sm_90 it traps rather than read weights it never streamed.  The block-scaled FP4 MMA it wraps has no Ampere
+// equivalent, and these stages serve native NVFP4/MXFP8 packs only (the STQ 2.5bpw pack's experts take the MMQ/fused
+// int8 paths), so the Ampere port carries no product here.  A port would replace the TMA tile load with a cooperative
+// cp.async copy and the NVFP4 sub-block dots with a shared-memory f16 relayout (see prefill/fp8_gemm.cu's sm_86
+// kernel for the pattern).
 
 namespace {
 
