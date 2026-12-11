@@ -610,6 +610,15 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
 }
 
+// The decode pair-rows kernels' L2 prefetch preamble: it exists to have the band's lines in flight while the previous
+// kernel of the chain still runs, which needs programmatic dependent launch (sm_90+).  Below sm_90 the launch is plain
+// and the prefetch only re-reads what the loop below reads next.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+constexpr bool PAIR_V8_PREFETCH = false;
+#else
+constexpr bool PAIR_V8_PREFETCH = true;
+#endif
+
 // Up to 8 entries of one expert on one band: each of the block's NWARP warps takes a run of the band's 128-input
 // blocks, and their sums are added in warp order.
 template<int K2, int N, int NWARP>
@@ -849,7 +858,11 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
     float* om = a.out + (size_t) m * a.cap * a.n_out;
     pdl_launch_dependents();
-    if ((int) blockIdx.y < a.total_groups && (band & 1) == 0) {
+    // The prefetch below is worth its bytes only where the grid starts while the previous kernel still runs (PDL) and
+    // the L2 is large (Blackwell).  Below sm_90 the launch is plain, so this block's turn comes only once exl3_in has
+    // finished: the prefetch would issue the very lines the loop below reads next, into a 4 MB L2 that a wave of
+    // ~8 blocks/SM x 23 KB of bands overruns, so the lines are fetched twice over the DRAM's 448 GB/s.
+    if (PAIR_V8_PREFETCH && (int) blockIdx.y < a.total_groups && (band & 1) == 0) {
         int b0 = 0;
         while (b0 + 1 < a.n_buckets && (int) blockIdx.y >= a.buckets[b0].end) ++b0;
         const PairV8Bucket& bk0 = a.buckets[b0];
@@ -911,7 +924,9 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
     pdl_launch_dependents();
     // Prefetch the first active group's band weights into L2 while waiting for exl3_in / exl3_mid to finish; the plan
     // arrays (n_groups, grp_start, ent_dst, ent_expert_ids, grp_ptr) and descriptors are immutable during the chain.
-    if ((band & 1) == 0) {
+    // PAIR_V8_PREFETCH: only where PDL exists (sm_90+) and the L2 is large; below sm_90 the plain launch makes this a
+    // second read of the lines the loop issues next, which the 4 MB L2 does not hold (see exl3_pair_rows_v8_kernel).
+    if (PAIR_V8_PREFETCH && (band & 1) == 0) {
         const int ng0 = *a.n_groups;
         if ((int) blockIdx.y < ng0) {
             const int e0 = a.grp_start[blockIdx.y];
