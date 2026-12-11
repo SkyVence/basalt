@@ -397,12 +397,23 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
+// The cluster attribute exists from sm_90 on; below it the kernel is a trap (the host runs
+// `gdn_gating_proj_slice_kernel`, the same bits) and is compiled without the attribute so this file builds.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define GP_CLUSTER_DIMS
+#else
+#define GP_CLUSTER_DIMS __cluster_dims__(1, 1, GP_S)
+#endif
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
-__global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+__global__ void GP_CLUSTER_DIMS __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    (void) x; (void) w; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) T; (void) K;
+    __trap();
+#else
     namespace cg = cooperative_groups;
     constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
     __shared__ __align__(16) float part[GP_TT * GP_LD];
@@ -504,6 +515,134 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
+#endif  // __CUDA_ARCH__ >= 900
+}
+
+// The same K-split gating GEMM without thread-block clusters (cc < 9.0: no distributed shared memory, no cluster
+// barrier).  A block takes ONE 16-row mma tile and runs the eight K slices on its four warps, two slices each: warp w
+// does slices w and w + 4, each over the whole tile, the same mma chain over the same k range as the cluster's block of
+// that rank.  The slice partials meet in this block's shared memory and are added in rank order into `acc` - the
+// cluster's `a = 0; a += remote[q]` for q = 0..7 - so the gates and betas are bitwise the cluster kernel's.
+// grid (ceil(T / 16)), 128 threads.
+template <class In, int GP_HV>
+__global__ void __launch_bounds__(128)
+    gdn_gating_proj_slice_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
+                                 const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
+                                 int64_t T, int64_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    constexpr int TT = 16;   // rows per block: one warp's mma tile
+    constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
+    __shared__ __align__(16) float part[4][TT * GP_LD];       // the four slices of a group, one per warp
+    __shared__ __align__(16) float acc[TT * 2 * GP_HV];       // the running sum over the slices, in rank order
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int64_t tile0 = (int64_t) blockIdx.x * TT;
+    const int64_t kslice = K / GP_S;
+    const int64_t ta = min(tile0 + g, T - 1), tb = min(tile0 + g + 8, T - 1);
+    for (int grp = 0; grp < GP_S / 4; ++grp) {
+        const int rank = 4 * grp + warp;                        // the slice this warp takes
+        const int64_t kbeg = (int64_t) rank * kslice;
+        // thread c reads 8 consecutive k per 32 (an mma step takes them as the pairs 0,1 and 2,3: the k order inside a
+        // step is free), so the four lanes of a row read 128 contiguous bytes of x and 64 of w, one wide load each
+        const In* xa = x + ta * K + kbeg + 8 * c;
+        const In* xb = x + tb * K + kbeg + 8 * c;
+        const uint16_t* wp = w + (int64_t) g * K + kbeg + 8 * c;   // row 8 j + g of the 96
+        float a[GP_NF][4] = {};
+        float4 qx[GP_AHEAD][4];   // the loads run GP_AHEAD steps of 32 k ahead of the products (a register queue)
+        uint4 qw[GP_AHEAD][GP_NF];
+        auto fetch = [&](int d, int64_t k) {
+            if constexpr (sizeof(In) == 4) {
+                qx[d][0] = *reinterpret_cast<const float4*>(xa + k);
+                qx[d][1] = *reinterpret_cast<const float4*>(xa + k + 4);
+                qx[d][2] = *reinterpret_cast<const float4*>(xb + k);
+                qx[d][3] = *reinterpret_cast<const float4*>(xb + k + 4);
+            } else {   // the eight BF16 values as raw bits in the first two queue slots
+                const uint4 ua = *reinterpret_cast<const uint4*>(xa + k), ub = *reinterpret_cast<const uint4*>(xb + k);
+                qx[d][0] = *reinterpret_cast<const float4*>(&ua);
+                qx[d][2] = *reinterpret_cast<const float4*>(&ub);
+            }
+#pragma unroll
+            for (int j = 0; j < GP_NF; ++j) qw[d][j] = *reinterpret_cast<const uint4*>(wp + (int64_t) 8 * j * K + k);
+        };
+        auto bf2 = [](float lo, float hi) { return __floats2bfloat162_rn(lo, hi); };
+        auto bits = [](__nv_bfloat162 v) { return *reinterpret_cast<unsigned*>(&v); };
+#pragma unroll
+        for (int d = 0; d < GP_AHEAD; ++d) fetch(d, 32 * d);
+        for (int64_t k = 0; k < kslice; k += 32 * GP_AHEAD) {
+#pragma unroll
+            for (int d = 0; d < GP_AHEAD; ++d) {
+                float4 fx[4];
+                uint4 wv[GP_NF];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) fx[i] = qx[d][i];
+#pragma unroll
+                for (int j = 0; j < GP_NF; ++j) wv[j] = qw[d][j];
+                if (k + 32 * (GP_AHEAD + d) < kslice) fetch(d, k + 32 * (GP_AHEAD + d));
+#pragma unroll
+                for (int step = 0; step < 2; ++step) {   // x = hi + lo, both BF16 (about 17 bits of x), one m16n8k16 each
+                    if constexpr (sizeof(In) == 2) {   // BF16 x: the codes themselves, one term
+                        const uint4 ua = *reinterpret_cast<const uint4*>(&fx[0]), ub = *reinterpret_cast<const uint4*>(&fx[2]);
+                        const unsigned h0 = step ? ua.z : ua.x, h1 = step ? ub.z : ub.x, h2 = step ? ua.w : ua.y, h3 = step ? ub.w : ub.y;
+#pragma unroll
+                        for (int j = 0; j < GP_NF; ++j) {
+                            const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                         : "+f"(a[j][0]), "+f"(a[j][1]), "+f"(a[j][2]), "+f"(a[j][3])
+                                         : "r"(h0), "r"(h1), "r"(h2), "r"(h3), "r"(b0), "r"(b1));
+                        }
+                        continue;
+                    }
+                    const float4 xa4 = fx[step], xb4 = fx[2 + step];
+                    const __nv_bfloat162 ha0 = bf2(xa4.x, xa4.y), ha1 = bf2(xa4.z, xa4.w);
+                    const __nv_bfloat162 hb0 = bf2(xb4.x, xb4.y), hb1 = bf2(xb4.z, xb4.w);
+                    const unsigned hi0 = bits(ha0), hi1 = bits(hb0), hi2 = bits(ha1), hi3 = bits(hb1);
+                    const unsigned lo0 = bits(bf2(xa4.x - __low2float(ha0), xa4.y - __high2float(ha0)));
+                    const unsigned lo1 = bits(bf2(xb4.x - __low2float(hb0), xb4.y - __high2float(hb0)));
+                    const unsigned lo2 = bits(bf2(xa4.z - __low2float(ha1), xa4.w - __high2float(ha1)));
+                    const unsigned lo3 = bits(bf2(xb4.z - __low2float(hb1), xb4.w - __high2float(hb1)));
+#pragma unroll
+                    for (int j = 0; j < GP_NF; ++j) {
+                        const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+f"(a[j][0]), "+f"(a[j][1]), "+f"(a[j][2]), "+f"(a[j][3])
+                                     : "r"(lo0), "r"(lo1), "r"(lo2), "r"(lo3), "r"(b0), "r"(b1));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+f"(a[j][0]), "+f"(a[j][1]), "+f"(a[j][2]), "+f"(a[j][3])
+                                     : "r"(hi0), "r"(hi1), "r"(hi2), "r"(hi3), "r"(b0), "r"(b1));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < GP_NF; ++j) {   // this warp's slice, laid out as the cluster kernel lays its block's
+            *reinterpret_cast<float2*>(&part[warp][g * GP_LD + 8 * j + 2 * c]) = make_float2(a[j][0], a[j][1]);
+            *reinterpret_cast<float2*>(&part[warp][(g + 8) * GP_LD + 8 * j + 2 * c]) = make_float2(a[j][2], a[j][3]);
+        }
+        __syncthreads();
+        // the four slices of this group, added in rank order: `a = 0; a += p` for the first, then `a += p`.  Every
+        // thread owns its own acc entries, so the order over q is its program order and needs no barrier.
+        for (int q = 0; q < 4; ++q) {
+            for (int idx = tid; idx < TT * 2 * GP_HV; idx += 128) {
+                const int tl = idx / (2 * GP_HV), h = idx % (2 * GP_HV);
+                const float p = part[q][tl * GP_LD + h];
+                acc[idx] = (grp == 0 && q == 0) ? 0.0f + p : acc[idx] + p;
+            }
+        }
+        __syncthreads();   // this group's partials are consumed before the next group writes them
+    }
+    for (int idx = tid; idx < TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const float a = acc[tl * (2 * GP_HV) + h];
+        const float b = acc[tl * (2 * GP_HV) + GP_HV + h];
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+#else
+    (void) x; (void) w; (void) dt; (void) ssm_a; (void) gate; (void) beta; (void) T; (void) K;
+    __trap();   // sm_90 and up run the cluster kernel; this one is kept so the host side compiles everywhere
+#endif
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
@@ -1048,6 +1187,27 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
     check("f32_rows_dot");
 }
 
+// Thread-block clusters (distributed shared memory, cluster launches) on this card and in this code, per device:
+// below cc 9.0 the gating GEMM runs the slice kernel, which needs neither.
+bool gating_clusters_ok() {
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (ok[dev] == 0) {
+        int major = 0;
+        cudaFuncAttributes fa{};
+        const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          major >= 9 && cudaFuncGetAttributes(&fa, gdn_gating_proj_kernel<float, 32>) == cudaSuccess &&
+                          fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+        (void) cudaGetLastError();
+        ok[dev] = runs ? 1 : 2;
+    }
+    return ok[dev] == 1;
+}
+
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
@@ -1055,6 +1215,15 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
+#if !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC >= 90)   // a blackwell build has no slice kernel
+    if (!gating_clusters_ok()) {
+        const dim3 sgrid((unsigned) ((T + 15) / 16));
+        if (HV == 32) gdn_gating_proj_slice_kernel<float, 32><<<sgrid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+        else gdn_gating_proj_slice_kernel<float, 48><<<sgrid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+        check("gdn_gating_proj");
+        return;
+    }
+#endif
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
     if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
@@ -1067,8 +1236,17 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
-    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
     const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
+#if !(defined(BASALT_CUDA_CC) && BASALT_CUDA_CC >= 90)
+    if (!gating_clusters_ok()) {
+        const dim3 sgrid((unsigned) ((T + 15) / 16));
+        if (HV == 32) gdn_gating_proj_slice_kernel<__nv_bfloat16, 32><<<sgrid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
+        else gdn_gating_proj_slice_kernel<__nv_bfloat16, 48><<<sgrid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
+        check("gdn_gating_proj");
+        return;
+    }
+#endif
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
     if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
