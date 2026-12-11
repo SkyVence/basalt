@@ -56,6 +56,11 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // sm_86 has no block-scaled FP8 MMA; the host refuses MXFP8 products there (require_mx8 below).
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+#else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -63,6 +68,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif  // sm_90 and up
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -454,8 +460,21 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     ck("write_table");
 }
 
+// The block-scaled MXFP8 tensor cores are Hopper and up; refuse the product on older GPUs rather than trap in a kernel.
+void require_mx8() {
+    int v = 0, dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev);
+    if (v >= 9) return;
+    basalt::log::error("basalt",
+                       "prefill mxfp8: the MXFP8 expert products need the block-scaled FP8 tensor cores (sm_90 or newer); "
+                       "this GPU is sm_%d0, and the sm_86 port carries the int8, Q8 and FP8-E4M3 row products only", v);
+    std::exit(1);
+}
+
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+    require_mx8();
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);

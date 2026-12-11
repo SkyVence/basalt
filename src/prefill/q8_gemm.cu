@@ -35,6 +35,20 @@ void ck(const char* what) {
     }
 }
 
+int compute_capability() {
+    static std::atomic<int> n{0};
+    int v = n.load(std::memory_order_relaxed);
+    if (v == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev);
+        if (v <= 0) v = 1;
+        n.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+bool sm86_path() { return compute_capability() < 9; }
+
 struct alignas(64) TmaDesc {
     unsigned long long w[16];
 };
@@ -73,6 +87,7 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
         : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
 }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
@@ -97,9 +112,184 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r,
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
 }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+#endif  // sm_90 and up (and the host pass)
+
+// ---- sm_86 (Ampere) fallback: no TMA, no mbarrier transaction counts.  The codes come in by cp.async (double
+// buffered), the consumers meet at __syncthreads, and each k32 step's int8 dot product is scaled by its token and weight
+// block scales exactly as the TMA kernels do, so a row's bits do not depend on the tile it falls in.
+constexpr int SBK = 64;            // K per stage of the fallback (two k32 steps)
+constexpr int SSTRIDE = SBK + 16;  // a staged row: 16-byte aligned, padded to keep ldmatrix's eight rows on 8 bank groups
+constexpr int FBT = 128;           // the fallback's tile: 128 tokens, 128 weight rows
+constexpr int FBR = 128;
+constexpr int FWT = 2, FWR = 4;    // 2 (tokens) x 4 (rows) warps, 8 warps
+constexpr int FNT = FWT * FWR * 32;
+constexpr int FWTOK = FBT / FWT, FWROW = FBR / FWR;
+constexpr int FMT = FWTOK / 16, FMR = FWROW / 8;
+constexpr int FSMEM = 2 * (FBT + FBR) * SSTRIDE;
+
+__device__ __forceinline__ unsigned fsu(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void fldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+__device__ __forceinline__ void fldsm2(unsigned& r0, unsigned& r1, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+__device__ __forceinline__ void fcp16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(fsu(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void fcp16z(void* dst, const void* src, int n) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(fsu(dst)), "l"(src), "r"(n) : "memory");
+}
+__device__ __forceinline__ void fcp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N> __device__ __forceinline__ void fcp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+
+struct FallbackArgs {
+    const int8_t* act;        // codes [rows][w_cols]
+    const float* a_scale;     // [w_cols / 32][act_scale_ld(rows)]
+    int a_sc_ld, k_blocks;
+};
+
+__global__ __launch_bounds__(FNT, 1) void gemm_sm86_kernel(const __grid_constant__ FallbackArgs fa, Args p) {
+    extern __shared__ __align__(1024) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + 2 * FBT * SSTRIDE;
+    const int tok_tile = (int) blockIdx.x % p.tok_tiles;
+    const int row_tile = (int) blockIdx.x / p.tok_tiles;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (row_tile >= p.seg[i].tile0) si = i;
+    const Seg& sg = p.seg[si];
+    const int row0 = (row_tile - sg.tile0) * FBR;
+    const int tok0 = tok_tile * FBT;
+    const int k = (int) p.k_tiles * BK;   // the plane's columns
+    const auto* w_codes = reinterpret_cast<const int8_t*>(static_cast<uintptr_t>(p.tm[1 + si].w[0]));
+    const int thread = (int) threadIdx.x, lane = thread & 31, warp = thread >> 5;
+    const int wtk = warp / FWR, wrw = warp % FWR;
+
+    const auto stage = [&](int slot, int kt) {
+        const int64_t k0 = (int64_t) kt * SBK;
+        unsigned char* as = act + slot * FBT * SSTRIDE;
+        unsigned char* ws = wt + slot * FBR * SSTRIDE;
+        for (int task = thread; task < FBT * (SBK / 16); task += FNT) {
+            const int row = task / (SBK / 16), seg = task - row * (SBK / 16);
+            unsigned char* dst = as + row * SSTRIDE + seg * 16;
+            const int token = tok0 + row;
+            if (token < p.ntok) fcp16(dst, fa.act + (int64_t) token * k + k0 + seg * 16);
+            else fcp16z(dst, fa.act, 0);
+        }
+        for (int task = thread; task < FBR * (SBK / 16); task += FNT) {
+            const int row = task / (SBK / 16), seg = task - row * (SBK / 16);
+            unsigned char* dst = ws + row * SSTRIDE + seg * 16;
+            if (row0 + row < sg.rows) fcp16(dst, w_codes + (int64_t) (row0 + row) * k + k0 + seg * 16);
+            else fcp16z(dst, w_codes, 0);
+        }
+    };
+
+    const int am = lane >> 3;
+    const int a_row = (lane & 7) + ((am & 1) << 3);
+    const int a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3);
+    const int b_col = ((lane >> 3) & 1) * 16;
+    const int g = lane >> 2, c2 = 2 * (lane & 3);
+    const int t_off = wtk * FWTOK + g, r_off = wrw * FWROW + c2;
+
+    float acc[FMT][FMR][4] = {};
+    const int k_stages = k / SBK;
+    stage(0, 0);
+    fcp_commit();
+    for (int kt = 0; kt < k_stages; ++kt) {
+        if (kt + 1 < k_stages) {
+            stage((kt + 1) & 1, kt + 1);
+            fcp_commit();
+            fcp_wait<1>();
+        } else {
+            fcp_wait<0>();
+        }
+        __syncthreads();
+        const unsigned char* as = act + (kt & 1) * FBT * SSTRIDE;
+        const unsigned char* ws = wt + (kt & 1) * FBR * SSTRIDE;
+        const int kb0 = kt * 2;   // the stage's first 32-value block
+        unsigned af[2][FMT][4], bf[2][FMR][2];
+        const auto load = [&](int ks, unsigned (&a)[FMT][4], unsigned (&b)[FMR][2]) {
+#pragma unroll
+            for (int mt = 0; mt < FMT; ++mt)
+                fldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
+                       fsu(as + (wtk * FWTOK + mt * 16 + a_row) * SSTRIDE + ks * 32 + a_col));
+#pragma unroll
+            for (int mr = 0; mr < FMR; mr += 2)
+                fldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1],
+                       fsu(ws + (wrw * FWROW + mr * 8 + b_row) * SSTRIDE + ks * 32 + b_col));
+        };
+        load(0, af[0], bf[0]);
+#pragma unroll
+        for (int ks = 0; ks < SBK / 32; ++ks) {
+            const int sl = ks & 1;
+            if (ks + 1 < SBK / 32) load(ks + 1, af[sl ^ 1], bf[sl ^ 1]);
+            const int kb = kb0 + ks;
+            float2 db[FMR];
+            const __half* wrow = reinterpret_cast<const __half*>(sg.w_scale) + (int64_t) kb * sg.w_sc_ld + row0 + r_off;
+#pragma unroll
+            for (int mr = 0; mr < FMR; ++mr) {
+                const int r = r_off + mr * 8;
+                db[mr] = row0 + r < sg.rows ? __half22float2(*reinterpret_cast<const __half2*>(wrow + mr * 8))
+                                            : make_float2(0.0f, 0.0f);
+            }
+            const float* arow = fa.a_scale + (int64_t) kb * fa.a_sc_ld + tok0 + t_off;
+#pragma unroll
+            for (int mt = 0; mt < FMT; ++mt) {
+                const int t0 = t_off + mt * 16, t1 = t0 + 8;
+                const float da0 = tok0 + t0 < p.ntok ? __ldg(arow + mt * 16) : 0.0f;
+                const float da1 = tok0 + t1 < p.ntok ? __ldg(arow + mt * 16 + 8) : 0.0f;
+#pragma unroll
+                for (int mr = 0; mr < FMR; ++mr) {
+                    int c0, c1, c2i, c3;
+                    mma_s8(c0, c1, c2i, c3, af[sl][mt][0], af[sl][mt][1], af[sl][mt][2], af[sl][mt][3],
+                           bf[sl][mr][0], bf[sl][mr][1]);
+                    acc[mt][mr][0] = fmaf((float) c0, da0 * db[mr].x, acc[mt][mr][0]);
+                    acc[mt][mr][1] = fmaf((float) c1, da0 * db[mr].y, acc[mt][mr][1]);
+                    acc[mt][mr][2] = fmaf((float) c2i, da1 * db[mr].x, acc[mt][mr][2]);
+                    acc[mt][mr][3] = fmaf((float) c3, da1 * db[mr].y, acc[mt][mr][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < FMT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + t_off + mt * 16 + h * 8;
+            if (tk >= p.ntok) continue;
+            float* orow = sg.dst + (int64_t) tk * sg.ld;
+#pragma unroll
+            for (int mr = 0; mr < FMR; ++mr) {
+                const int r = row0 + r_off + mr * 8;
+                if (r >= sg.rows) continue;
+                if (p.epi == (int) Epilogue::StoreBF16) {
+                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(sg.dst) + (int64_t) tk * sg.ld + r) = b2;
+                    continue;
+                }
+                float2* dst = reinterpret_cast<float2*>(orow + r);
+                if (p.epi == (int) Epilogue::Add) {
+                    float2 v = *dst;
+                    v.x += acc[mt][mr][2 * h];
+                    v.y += acc[mt][mr][2 * h + 1];
+                    *dst = v;
+                } else {
+                    *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                }
+            }
+        }
+}
 
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    return;   // the TMA kernel: sm_86 takes gemm_sm86_kernel
+#else
     constexpr int BT = 64, BR = 64, WT = 2, WR = 2;
     constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
@@ -267,10 +457,14 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             }
         }
     }
+#endif
 }
 
 __global__ __launch_bounds__(512, 1)
 void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    return;   // the TMA kernel: sm_86 takes gemm_sm86_kernel
+#else
     constexpr int BT = 128, BR = 128, WR = 4;
     constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
@@ -427,6 +621,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
             }
         }
     }
+#endif
 }
 
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -669,8 +864,12 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
-        cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
+        if (sm86_path()) {
+            cudaFuncSetAttribute(gemm_sm86_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FSMEM);
+        } else {
+            cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
+            cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
+        }
         configured[dev].store(true, std::memory_order_release);
     }
     int tiles_128 = 0;
@@ -686,16 +885,18 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         tiles_128 += (int) ((s.rows + 127) / 128);
     }
     const int tok_128 = (int) ((rows + 127) / 128);
-    const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
-    const int bt = use_128 ? 128 : 64;
-    const int br = use_128 ? 128 : 64;
+    const bool fallback = sm86_path();   // 128 x 128 tiles from cp.async stages; the plans below are the TMA kernel's
+    const bool use_128 = fallback || (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
+    const int bt = use_128 ? FBT : 64;
+    const int br = use_128 ? FBR : 64;
 
     Args p{};
-    tmap(&p.tm[0], act, rows, w_cols, bt);
+    if (!fallback) tmap(&p.tm[0], act, rows, w_cols, bt);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, br);
+        if (!fallback) tmap(&p.tm[1 + i], s.w, s.rows, w_cols, br);
+        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
         p.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
                     (int) scale_plane_ld(s.rows), tiles};
         tiles += (int) ((s.rows + br - 1) / br);
@@ -710,7 +911,14 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
-    if (use_128) {
+    if (fallback) {
+        FallbackArgs fa{};
+        fa.act = static_cast<const int8_t*>(act);
+        fa.a_scale = p.a_scale;
+        fa.a_sc_ld = p.a_sc_ld;
+        fa.k_blocks = p.k_blocks;
+        gemm_sm86_kernel<<<grid, FNT, FSMEM, (cudaStream_t) stream>>>(fa, p);
+    } else if (use_128) {
         gemm_128x128_u16_kernel<<<grid, 512, smem_bytes<128, 128>(), (cudaStream_t) stream>>>(p);
     } else {
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);

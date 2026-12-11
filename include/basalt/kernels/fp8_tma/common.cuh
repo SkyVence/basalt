@@ -114,6 +114,15 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+// There is no block-scaled FP8 MMA below Hopper.  Kernels that need one take the fallback in
+// fp8_mma_compute_stage (fp8_gemm.cuh), which dequantizes to f16 and uses mma.sync; a direct call here can only be a
+// Blackwell-only kernel reached on the wrong device, so fail loudly rather than compute something else.
+__device__ __forceinline__ void mma_fp8_e4m3(float&, float&, float&, float&, unsigned, unsigned, unsigned, unsigned,
+                                            unsigned, unsigned) {
+    __trap();
+}
+#else
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
@@ -130,6 +139,8 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
 }
+
+#endif  // sm_90 and up
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
 
@@ -169,6 +180,7 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
 }
@@ -218,6 +230,8 @@ __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap
                  : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
                  : "memory");
 }
+
+#endif  // the TMA / mbarrier primitives (sm_90 and up; the host pass sees them too)
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
 
@@ -304,7 +318,8 @@ __device__ __forceinline__ float2 bf16x2_bits_to_float2(std::uint32_t bits) {
 }
 
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+#if (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
     unsigned result;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
     return result;
@@ -362,6 +377,24 @@ __device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLa
 __device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
+
+// The device's compute capability (major): the kernels below that issue TMA or the block-scaled MMAs take the cp.async
+// and mma.sync fallbacks below sm_90.
+inline int device_cc_major() {
+    static std::atomic<int> cached{0};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v == 0) {
+        int device = 0;
+        cudaGetDevice(&device);
+        cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, device);
+        if (v <= 0) v = 1;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// True where the kernel must use the fallbacks (Ampere and older: no TMA, no block-scaled MMA).
+inline bool below_sm90() { return device_cc_major() < 9; }
 
 // AlwaysDynamic is for kernels that declare extern shared storage at every size.
 template <int Bytes, auto Kernel, bool AlwaysDynamic = false>
