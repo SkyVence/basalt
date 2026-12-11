@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include <atomic>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -213,44 +214,135 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 }  // namespace
 
 // ---- Ampere (sm_86): the same product without TMA or FP8 tensor cores -------------------------------
-// The E4M3 codes decode with CUDA's software conversion and the dot runs on the FP32 units: a warp a row, one
-// code a lane, the products in FP32 and the row scales in the epilogue.  Slow next to the Blackwell tile, but the
-// same values to within the MMA's FP32 accumulation, and this path is only the hyper-connection's down projection.
+// There is no block-scaled FP8 mma below Hopper, but E4M3's 3-bit significand is exact in f16, so the same bytes run
+// through the f16 tensor cores instead of the FP32 units: fp8_tma/fp8_gemm.cuh's cp.async stages decode each k16
+// group in registers with the bit trick (value / 256, then an exact power-of-two multiply) and feed mma.sync
+// m16n8k16 with FP32 accumulation.  The k16 steps run in K order, so an output row's bits depend on neither the token
+// tile nor the chunk length.  The plain projection's epilogue stages a tile through BF16 in shared memory, one
+// rounding more than this entry point's FP32 contract; the collective epilogue below writes the scaled FP32
+// fragments straight out instead (and its BF16 sibling rounds once, as the Blackwell tile does).
 namespace {
 
-__device__ __forceinline__ float f8_value(std::uint8_t code) {
-    return __half2float(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3));
-}
 __device__ __forceinline__ float bf16_value(std::uint16_t bits) { return __uint_as_float((std::uint32_t) bits << 16); }
 __device__ __forceinline__ std::uint16_t bf16_bits(float v) {
     return __bfloat16_as_ushort(__float2bfloat16_rn(v));
 }
-// the warp's dot product of two k-long E4M3 rows, broadcast to every lane
+// the warp's dot product of two k-long E4M3 rows, broadcast to every lane (the SwiGLU and shared-down fallbacks)
 __device__ __forceinline__ float warp_dot(const std::uint8_t* __restrict__ a, const std::uint8_t* __restrict__ b, int k,
                                           int lane) {
     float s = 0.0f;
-    for (int i = lane; i < k; i += 32) s = fmaf(f8_value(a[i]), f8_value(b[i]), s);
+    for (int i = lane; i < k; i += 32)
+        s = fmaf(__half2float(__nv_cvt_fp8_to_halfraw(a[i], __NV_E4M3)),
+                 __half2float(__nv_cvt_fp8_to_halfraw(b[i], __NV_E4M3)), s);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
     return __shfl_sync(0xffffffffu, s, 0);
 }
 
+// The output view of the FP32 product: [tokens][rows].
+struct F32RowsOut {
+    float* data;
+    int rows;
+    __device__ __forceinline__ float* at(int row, int token) const {
+        return data + static_cast<std::int64_t>(token) * rows + row;
+    }
+};
+
+// The mma fragments (already multiplied by the token and row scales) out to the output.  The row tile divides the
+// weight rows, so only the token edge needs a guard; the caller runs FullTokens when the tile is whole.
 template <bool Bf16>
-__global__ void f8_linear_kernel(const std::uint8_t* __restrict__ x, const float* __restrict__ x_scales,
-                                 const std::uint8_t* __restrict__ w, const std::uint16_t* __restrict__ w_scales,
-                                 void* __restrict__ y, int rows, int k) {
-    const int warps = (int) blockDim.x >> 5;
-    const int lane = (int) threadIdx.x & 31;
-    const int row = (int) blockIdx.x * warps + ((int) threadIdx.x >> 5);
-    const int token = (int) blockIdx.y;
-    if (row >= rows) return;
-    const float d = warp_dot(x + (std::int64_t) token * k, w + (std::int64_t) row * k, k, lane);
-    if (lane != 0) return;
-    const float v = d * x_scales[token] * bf16_value(w_scales[row]);
-    if constexpr (Bf16)
-        reinterpret_cast<std::uint16_t*>(y)[(std::int64_t) token * rows + row] = bf16_bits(v);
+struct DirectEpilogue {
+    template <class S, bool Full, class Output>
+    __device__ __forceinline__ void finish_tile(Output output, unsigned char *,
+                                                float (&acc)[S::kMmaTokens][S::kMmaRows][4], int row_begin,
+                                                int token_begin, int, int token_end) const {
+        constexpr int producers = [] {
+            if constexpr (requires { S::kProducerThreads; })
+                return S::kProducerThreads;
+            else
+                return 0;
+        }();
+        const int tid = static_cast<int>(threadIdx.x) - producers;
+        const int warp = tid >> 5, lane = tid & 31;
+        const int token = token_begin + (warp / S::kWarpsRows) * S::kWarpTokens + (lane >> 2);
+        const int row = row_begin + (warp % S::kWarpsRows) * S::kWarpRows + 2 * (lane & 3);
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt)
+#pragma unroll
+            for (int mr = 0; mr < S::kMmaRows; ++mr) {
+                const float(&v)[4] = acc[mt][mr];
+                const int r = row + mr * 8;
+                const int t0 = token + mt * 16, t1 = t0 + 8;
+                if (Full || t0 < token_end) {
+                    if constexpr (Bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(output.at(r, t0)) = __floats2bfloat162_rn(v[0], v[1]);
+                    else
+                        *reinterpret_cast<float2*>(output.at(r, t0)) = make_float2(v[0], v[1]);
+                }
+                if (Full || t1 < token_end) {
+                    if constexpr (Bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(output.at(r, t1)) = __floats2bfloat162_rn(v[2], v[3]);
+                    else
+                        *reinterpret_cast<float2*>(output.at(r, t1)) = make_float2(v[2], v[3]);
+                }
+            }
+    }
+};
+
+namespace ft = fp8_tma;
+// A warp's 64 tokens x 32 weight rows: eight warps as 2 x 4 over a 128 x 128 block (16 mma tiles), two stages of
+// 128 K values; the 64-token block is the same eight warps over half the mma tiles (with a third stage).  The row
+// tile has to divide the tensor's rows (the launcher maps row_tiles = rows / kBlockRows), so a width that is not a
+// multiple of 128 takes the 128 x 64 block of four warps.
+using AmpHalf = ft::Fp8A8MmaSchedule<64, 128, 128, 2, 4, 3, 1, ft::Cache::cg, ft::Cache::cg,
+                                     ft::Fp8MmaFragmentPipeline::PingPong, ft::Fp8MmaRaster::TokenFast>;
+using AmpFull = ft::Fp8A8MmaSchedule<128, 128, 128, 2, 4, 2, 1, ft::Cache::cg, ft::Cache::cg,
+                                     ft::Fp8MmaFragmentPipeline::PingPong, ft::Fp8MmaRaster::TokenFast>;
+using AmpSlim = ft::Fp8A8MmaSchedule<128, 64, 128, 2, 2, 2, 1, ft::Cache::cg, ft::Cache::cg,
+                                     ft::Fp8MmaFragmentPipeline::PingPong, ft::Fp8MmaRaster::TokenFast>;
+
+int multiprocessors() {
+    static std::atomic<int> n{0};
+    int v = n.load(std::memory_order_relaxed);
+    if (v == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        if (v <= 0) v = 1;
+        n.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// The grid is row tiles x token tiles and every block of a call runs the same K loop, so a call's time is its waves
+// of blocks.  The 64-token block carries 55% of the 128-token block's time (a measured ratio, and the same eight
+// warps' K loop with half the mma tiles): it is the shorter call exactly when the full block's count would round up
+// to another wave.
+bool use_half_block(int tokens, int row_tiles) {
+    const int per_wave = multiprocessors();
+    const int waves64 = (row_tiles * ft::div_up(tokens, 64) + per_wave - 1) / per_wave;
+    const int waves128 = (row_tiles * ft::div_up(tokens, 128) + per_wave - 1) / per_wave;
+    return waves64 * 55 < waves128 * 100;
+}
+
+template <bool Bf16>
+void gemm_ampere(const Fp8A8Gemm& g, void* y, cudaStream_t stream) {
+    const ft::Fp8A8Operands p{g.x,    g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales),
+                              g.rows, g.k,        g.tokens};
+    const auto launch = [&]<class Schedule>() {
+        if constexpr (Bf16)
+            ft::launch_fp8_a8_mma<Schedule>(p, ft::LinearBf16Output{static_cast<__nv_bfloat16*>(y), g.rows},
+                                            DirectEpilogue<true>{}, stream);
+        else
+            ft::launch_fp8_a8_mma<Schedule>(p, F32RowsOut{static_cast<float*>(y), g.rows}, DirectEpilogue<false>{},
+                                            stream);
+    };
+    if (g.rows % 128 != 0)
+        launch.template operator()<AmpSlim>();
+    else if (use_half_block(g.tokens, g.rows / 128))
+        launch.template operator()<AmpHalf>();
     else
-        reinterpret_cast<float*>(y)[(std::int64_t) token * rows + row] = v;
+        launch.template operator()<AmpFull>();
 }
 
 // the gate rows then the up rows (width each); y[token][j] = BF16(silu(gate_j) * up_j)
@@ -311,18 +403,12 @@ void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes,
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
     check_ampere(g);
-    const dim3 grid((unsigned) ((g.rows + kWarpsPerBlock - 1) / kWarpsPerBlock), (unsigned) g.tokens);
-    f8_linear_kernel<true><<<grid, 32 * kWarpsPerBlock, 0, (cudaStream_t) stream>>>(g.x, g.x_scales, g.w, g.w_scales, y,
-                                                                                    g.rows, g.k);
-    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    gemm_ampere<true>(g, y, (cudaStream_t) stream);
 }
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check_ampere(g);
-    const dim3 grid((unsigned) ((g.rows + kWarpsPerBlock - 1) / kWarpsPerBlock), (unsigned) g.tokens);
-    f8_linear_kernel<false><<<grid, 32 * kWarpsPerBlock, 0, (cudaStream_t) stream>>>(g.x, g.x_scales, g.w, g.w_scales, y,
-                                                                                     g.rows, g.k);
-    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    gemm_ampere<false>(g, y, (cudaStream_t) stream);
 }
 
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
