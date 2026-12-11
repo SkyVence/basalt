@@ -43,7 +43,18 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
     bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
     for (int k = 0; k < 4; ++k) {
         unsigned d;
+#if BASALT_BF16X2_MUL
         asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
+#else
+        // Below sm_90 bf16 multiply is not an instruction: the reference takes the product in f32 (exact for these
+        // operands) and rounds once to bf16, which is the value mul.rn.bf16x2 gives.
+        const __nv_bfloat162 tb = *reinterpret_cast<const __nv_bfloat162*>(&t[k]);
+        const unsigned sc_bits = bk::e4m3x2_bf16x2_via_f16(s | (s << 8));
+        const __nv_bfloat162 sb = *reinterpret_cast<const __nv_bfloat162*>(&sc_bits);
+        const float2 tf = __bfloat1622float2(tb), sf = __bfloat1622float2(sb);
+        const __nv_bfloat162 r = __floats2bfloat162_rn(tf.x * sf.x, tf.y * sf.y);
+        d = *reinterpret_cast<const unsigned*>(&r);
+#endif
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }
