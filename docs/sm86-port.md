@@ -75,6 +75,42 @@ experts that do not fit in 8 GB stay in host RAM and are read over PCIe.
 
 ## Status
 
-Build: see the commit messages. The port is not complete: `mxf4nvf4` / `mxf8f6f4` blocked-scale tiles and the TMA
-pipelines in `hc_fused`, `hc_fp8_mix`, `gdn_prompt`, `verify_kernels` and the FP4/MXFP8 prefill libraries are being
-replaced. Numbers are recorded in the branch's final report, not here.
+Build: `ninja -C build-sm86` is green for `-DBASALT_MODELS=qwen4exp -DCMAKE_CUDA_ARCHITECTURES=86` (CUDA 13.5.1,
+GCC 13.3), and `bin/basalt` loads the 8 GB STQ pack on an RTX 3070 and answers coherently.
+
+Measured on this machine (Ryzen 7 9800X3D, 32 GB DDR5-6000, RTX 3070 at 220 W, desktop using ~2.4 GiB VRAM so ~4.3 GiB
+free at start), pack `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt`, `--kv int8 --ple-io direct --drafter mtp
+--vram-reserve-mib 1024`, `basalt-bench --seed 1 -r 2`:
+
+| test | tok/s | accept % | draft len |
+| --- | ---: | ---: | ---: |
+| pp16384 | 431 ± 6 | - | - |
+| tg conv | 62 ± 2 | 72.9 | 1.83 |
+| tg struct | 74 ± 1 | 79.0 | 2.79 |
+| tg prose | 62 ± 1 | 63.1 | 1.05 |
+
+VRAM while running: 6.7 GiB used of 8.0 (1.1 GiB free above the reserve). The engine keeps 9.4 GiB of experts
+page-locked in host RAM and ~990 expert blobs (0.9 GiB) in the card's cache, swapping the hottest; this machine's PCIe
+4.0 x16 link probes at 26.9 GB/s, so decode is mostly the CPU/RAM expert tier (a 60% CPU share in prompt reads).
+
+Generate, same pack, `--max-context 2048 --spec 2`:
+
+```
+prompt  : 760 6511 314 9338 369              ("The capital of France is")
+output  : 11751 13 561 6511 314 9564 369 ... (" Paris. The capital of Germany is Berlin. The capital of Italy is Rome. ...")
+decode 36.4 tok/s, prefill 17.3 tok/s (4 tokens)
+```
+
+`--kv nvfp4` is the Blackwell tensor-core KV format; on Ampere use `--kv int8` (the pack's recommended format anyway).
+
+## What is still Blackwell-only on this branch
+
+- The NVFP4 / MXFP8 expert tiles and their TMA pipelines: the engine never selects them below sm_90
+  (`peer_experts.cpp`, `verify.hpp`'s `tile_type`), and `moe_fp4` / `moe_mxfp8` refuse with a message.
+- The fused hyper-connection read (`hc_fused`) and the fused mid chain: below sm_90 they fall back to the unfused
+  paths, which the engine logs as `mid_chain: device not covered ... the unfused kernels run`.
+- `fp8_a8_gemm_test`'s direct tile schedule: on sm_86 it is compared in values (its epilogue stages through BF16), not
+  bits.  `dense_tc_parity` skips itself on Ampere ("needs thread-block clusters") while the engine's int8-row dense
+  path (`dense_sk`) is used by the packs and runs.
+
+Numbers are one machine's; the Blackwell tiles are faster than these fallbacks by design.
