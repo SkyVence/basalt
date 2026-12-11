@@ -818,44 +818,60 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     }
 }
 
-// ---- sm_86: the same chain on the CUDA cores, a token at a time -----------------------------------------------------
+// ---- sm_86: the same chain on the CUDA cores, a window's tokens together --------------------------------------------
 // A card below sm_90 has neither the FP8 tensor cores nor TMA, so the two routes above are built out: the E4M3 codes are
 // decoded exactly in registers (the code's sign, exponent and mantissa are an f16's bits shifted, times 2^8) and the dots
-// run in FP32 on every core.  A block's work is one token's (or one slice of it) and this route reads no other token's
-// values, so a token's outputs are the same bits at every window width, which is the property the routes above keep.
+// run in FP32 on every core.
 //
 // The rounding is the same as the encoded route's: a K segment's E4M3 scale is its largest magnitude / 448, the rank
 // vector's one scale over its 256 values, the norm gain the FP32 (1 + w) of the normalized BF16 rows.
+//
+// Every chain keeps the order the scalar route had, so a read's values are the same bits: a rank row's dot is its 32
+// spans of 256 values (one a lane, ascending), the 16 K segments are added in order, and the four stream gates are mixed
+// in order.  A CTA takes a rank row (down) or 32 output features (up) and runs *every token of the window* against it, so
+// the 2 MiB of codes are fetched once per read instead of once per token; the codes are read 16 bytes at a
+// time (four codes a lane instruction), and the inject dots are one CTA a (token, row) so four run side by side.
+
+// the four words of a 16-byte load, a j the compiler resolves
+__device__ __forceinline__ uint32_t hc86_pick4(const uint4& v, int j) {
+    return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
+}
 
 // two E4M3 codes (the low two bytes of `two`) as their exact FP32 values
 __device__ __forceinline__ float2 hc86_e4m3_pair(uint32_t two) {
-    const uint32_t h = ((two & 0x00000080u) << 8) | ((two & 0x0000007fu) << 7) |
-                       ((two & 0x00008000u) << 16) | ((two & 0x00007f00u) << 15);
+    // the two codes' bytes into the two halves' exponent/mantissa fields (seven bits, shifted by seven), their sign
+    // bits at each half's top, then times 2^8 for the two bias differences: exact for every E4M3 code
+    const uint32_t r = __byte_perm(two, 0u, 0x4140);   // code 0 at bits 0..7, code 1 at bits 16..23
+    const uint32_t h = ((r & 0x007f007fu) << 7) | ((r & 0x00800080u) << 8);
     const __half2 f = __hmul2(*reinterpret_cast<const __half2*>(&h), __half2_raw{0x5c00u, 0x5c00u});   // 2^8 a half
     return __half22float2(f);
 }
 
-// four E4M3 codes of `w` times the four FP32 values at x, added to s in index order
-__device__ __forceinline__ float hc86_dot4(const std::uint8_t* w, const float* x, float s) {
-    const uint32_t q = *reinterpret_cast<const uint32_t*>(w);
-    const float2 a = hc86_e4m3_pair(q & 0xffffu), b = hc86_e4m3_pair(q >> 16);
-    s = __fmaf_rn(a.x, x[0], s);
-    s = __fmaf_rn(a.y, x[1], s);
-    s = __fmaf_rn(b.x, x[2], s);
-    s = __fmaf_rn(b.y, x[3], s);
-    return s;
+// the sixteen E4M3 codes of a 16-byte load as their FP32 values, in order
+__device__ __forceinline__ void hc86_decode16(const uint4& v, float (&out)[16]) {
+    const uint32_t q[4]{v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float2 lo = hc86_e4m3_pair(q[c] & 0xffffu), hi = hc86_e4m3_pair(q[c] >> 16);
+        out[4 * c + 0] = lo.x;
+        out[4 * c + 1] = lo.y;
+        out[4 * c + 2] = hi.x;
+        out[4 * c + 3] = hi.y;
+    }
 }
-// four E4M3 codes of w times four E4M3 codes of q
-__device__ __forceinline__ float hc86_dot4x4(const std::uint8_t* w, const std::uint8_t* q, float s) {
-    const uint32_t a = *reinterpret_cast<const uint32_t*>(w), b = *reinterpret_cast<const uint32_t*>(q);
-    const float2 w0 = hc86_e4m3_pair(a & 0xffffu), w1 = hc86_e4m3_pair(a >> 16);
-    const float2 x0 = hc86_e4m3_pair(b & 0xffffu), x1 = hc86_e4m3_pair(b >> 16);
-    s = __fmaf_rn(w0.x, x0.x, s);
-    s = __fmaf_rn(w0.y, x0.y, s);
-    s = __fmaf_rn(w1.x, x1.x, s);
-    s = __fmaf_rn(w1.y, x1.y, s);
-    return s;
+
+// the k-th BF16 pair of a 16-byte load as FP32 values (k 0..3)
+__device__ __forceinline__ float2 hc86_bf16_pair(const uint4& v, int k) {
+    const uint32_t w = hc86_pick4(v, k);
+    return make_float2(__bfloat162float(__ushort_as_bfloat16((std::uint16_t) (w & 0xffffu))),
+                       __bfloat162float(__ushort_as_bfloat16((std::uint16_t) (w >> 16))));
 }
+
+// A CTA a rank row for the down product (a warp, 256 CTAs: five or six warps of the read on every SM) and a CTA 32 output
+// features of the four streams for the up product (four warps).
+constexpr int kHc86DownThreads = 32;
+constexpr int kHc86UpFeatures = 32;
+constexpr int kHc86UpThreads = 128;
 
 // ---- the combine: R', the stream norms, the normalized BF16 rows and the K segments' E4M3 codes (one CTA a stream)
 template <Mode M>
@@ -898,83 +914,163 @@ __global__ __launch_bounds__(256) void hc86_combine(Inputs o, std::uint8_t* code
     store_vec(codes + (std::int64_t) row * H + tid * 8, load_vec<uint2>(bits));   // [token][stream][feature]
 }
 
-// ---- the injection dots: w_inject's four rows against the token's normalized values (one CTA a token)
+// ---- the injection dots: w_inject's four rows against the token's normalized values (one CTA a token and row) -------
+// The per-thread chain, the warp tree and the eight partials' order are the scalar route's, so the bits are.
 __global__ __launch_bounds__(256) void hc86_inject(const Bf* normalized, const Bf* w_inject, float* out) {
-    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    __shared__ float parts[4][8];
+    const int t = blockIdx.x, j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ float parts[8];
     const Bf* x = normalized + (std::int64_t) t * G::kTotal + tid * 32;
-    float a[4]{};
+    const Bf* w = w_inject + (std::int64_t) j * G::kTotal + tid * 32;
+    float a = 0;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const Bf* w = w_inject + (std::int64_t) j * G::kTotal + tid * 32;
+    for (int i = 0; i < 32; i += 8) {   // 16 bytes a load: eight BF16 values
+        const uint4 xb = load_vec<uint4>(x + i), wb = load_vec<uint4>(w + i);
 #pragma unroll
-        for (int i = 0; i < 32; i += 2) {
-            const float2 xv = __bfloat1622float2(load_vec<Pair>(x + i));
-            const float2 wv = __bfloat1622float2(load_vec<Pair>(w + i));
-            a[j] = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, a[j]));
+        for (int k = 0; k < 4; ++k) {
+            const float2 xv = hc86_bf16_pair(xb, k), wv = hc86_bf16_pair(wb, k);
+            a = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, a));
         }
-        a[j] = warp_reduce_sum(a[j]);
-        if (lane == 0) parts[j][warp] = a[j];
     }
-    __syncthreads();
-    if (tid < 4) {
-        float s = parts[tid][0];
-#pragma unroll
-        for (int w = 1; w < 8; ++w) s += parts[tid][w];
-        out[t * G::kStreams + tid] = s;
-    }
-}
-
-// ---- the down product: w_down's rank rows against the token's codes (one CTA eight rows of one token)
-__global__ __launch_bounds__(256) void hc86_down(const std::uint8_t* codes, const float* controls,
-                                                 const std::uint8_t* w_down, const Bf* w_down_scales, float* lo) {
-    const int t = blockIdx.x >> 5, rg = blockIdx.x & 31;
-    const int tid = threadIdx.x, lane = tid & 31, row = rg * 8 + (tid >> 5);
-    const std::uint8_t* xq = codes + (std::int64_t) t * G::kTotal;
-    const std::uint8_t* wq = w_down + (std::int64_t) row * G::kTotal;
-    const int first = lane * 256;   // a lane's 256 values: one K segment's half
-    float s = 0;
-    for (int i = first; i < first + 256; i += 4) s = hc86_dot4x4(wq + i, xq + i, s);
-    // two lanes a segment: the segment's sum in both, then the segments added in order (as the MMA chain does)
-    s += __shfl_xor_sync(0xffffffffu, s, 1);
-    float acc = 0;
-#pragma unroll
-    for (int p = 0; p < 16; ++p) acc = __fmaf_rn(__shfl_sync(0xffffffffu, s, 2 * p), controls[t * 16 + p], acc);
-    if (lane == 0) lo[(std::int64_t) t * G::kRank + row] = silu(acc * __bfloat162float(w_down_scales[row]) * .25F);
-}
-
-// ---- the up product with the fused gate/mix epilogue: one feature a thread, its four stream rows (one CTA 256 features)
-__global__ __launch_bounds__(256) void hc86_up(const float* lo, const std::uint8_t* w_up, const Bf* w_up_scales,
-                                               const Bf* normalized, float* mixed) {
-    constexpr int H = G::kWidth, R = G::kRank;
-    const int t = blockIdx.y, tid = threadIdx.x, d = (int) blockIdx.x * 256 + tid;
-    __shared__ std::uint8_t qlo[R];
-    __shared__ float slo, wmax[8];
-    // the rank vector's one E4M3 scale over its 256 values, then its codes
-    float m = warp_max(fabsf(lo[(std::int64_t) t * R + tid]));
-    if ((tid & 31) == 0) wmax[tid >> 5] = m;
+    a = warp_reduce_sum(a);
+    if (lane == 0) parts[warp] = a;
     __syncthreads();
     if (tid == 0) {
-        float mx = wmax[0];
+        float s = parts[0];
 #pragma unroll
-        for (int i = 1; i < 8; ++i) mx = fmaxf(mx, wmax[i]);
-        slo = mx > 0 ? mx / 448.F : 0.F;
+        for (int k = 1; k < 8; ++k) s += parts[k];
+        out[t * G::kStreams + j] = s;
     }
-    __syncthreads();
-    const float inv = slo > 0 ? 1.F / slo : 0.F;
-    qlo[tid] = __nv_cvt_float_to_fp8(lo[(std::int64_t) t * R + tid] * inv, __NV_SATFINITE, __NV_E4M3);
-    __syncthreads();
-    float acc = 0;
+}
+
+// ---- the down product: w_down's rank rows against the window's codes (a CTA a row, its 32 lanes the row's 32 spans) ---
+template <int TMax>
+__global__ __launch_bounds__(kHc86DownThreads) void hc86_down(const std::uint8_t* codes, const float* controls,
+                                                              const std::uint8_t* w_down, const Bf* w_down_scales,
+                                                              float* lo, int columns) {
+    constexpr int R = G::kRank, K = G::kTotal;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x;
+    const std::uint8_t* wq = w_down + (std::int64_t) row * K + lane * 256;
+    for (int t0 = 0; t0 < columns; t0 += TMax) {
+        const int n = min(TMax, columns - t0);
+        float s[TMax];
 #pragma unroll
-    for (int s = 0; s < G::kStreams; ++s) {
-        const int row = s * H + d;
-        const std::uint8_t* w = w_up + (std::int64_t) row * R;
-        float dot = 0;
-        for (int i = 0; i < R; i += 4) dot = hc86_dot4x4(w + i, qlo + i, dot);
-        const float gate = sigmoid(dot * slo * __bfloat162float(w_up_scales[row]));
-        acc = fmaf(gate, __bfloat162float(normalized[(std::int64_t) t * G::kTotal + row]), acc);
+        for (int t = 0; t < TMax; ++t) s[t] = 0;
+        // a lane's 256 values, 16 a load: the row's codes are decoded once for every token of the group
+#pragma unroll 4
+        for (int i = 0; i < 256; i += 16) {
+            float wv[16];
+            hc86_decode16(streaming_load(reinterpret_cast<const uint4*>(wq + i)), wv);   // read once, not cached
+#pragma unroll
+            for (int t = 0; t < TMax; ++t) {
+                if (t >= n) continue;
+                float xv[16];
+                hc86_decode16(load_vec<uint4>(codes + (std::int64_t) (t0 + t) * K + lane * 256 + i), xv);
+#pragma unroll
+                for (int k = 0; k < 16; ++k) s[t] = fmaf(wv[k], xv[k], s[t]);
+            }
+        }
+        // two lanes a K segment (the segment's sum in both), then the segments in order: the scalar route's chains
+#pragma unroll
+        for (int t = 0; t < TMax; ++t) {
+            if (t >= n) continue;
+            const std::int64_t token = t0 + t;
+            const float v = s[t] + __shfl_xor_sync(0xffffffffu, s[t], 1);
+            const float* c = controls + token * kDownParts;
+            float acc = 0;
+#pragma unroll
+            for (int p = 0; p < kDownParts; ++p) acc = __fmaf_rn(__shfl_sync(0xffffffffu, v, 2 * p), c[p], acc);
+            if (lane == 0)
+                lo[token * R + row] = silu(acc * __bfloat162float(w_down_scales[row]) * .25F);
+        }
     }
-    mixed[(std::int64_t) t * H + d] = acc * .25F;
+}
+
+// ---- the up product with the fused gate/mix epilogue --------------------------------------------------------------
+// A CTA owns 32 output features of all four streams (a warp a stream, a lane a feature's rank row), runs the rank rows
+// against the window's rank vectors once for every token of the window, and mixes the four streams' gates in the scalar
+// route's order.
+template <int TMax>
+__global__ __launch_bounds__(kHc86UpThreads) void hc86_up(const float* lo, const std::uint8_t* w_up,
+                                                          const Bf* w_up_scales, const Bf* normalized, float* mixed,
+                                                          int columns) {
+    constexpr int H = G::kWidth, R = G::kRank, K = G::kTotal, F = kHc86UpFeatures;
+    __shared__ __align__(16) float qlo[TMax * R];   // the window's rank vectors, quantized (their E4M3 values)
+    __shared__ float slo[TMax];                     // one E4M3 scale each
+    __shared__ float gates[TMax][G::kStreams][F];   // the four streams' sigmoids
+    // a CTA's threads cover the streams of its features: 32/F streams a warp, F features a lane group
+    constexpr int StreamsPerWarp = 32 / F;
+    const int lane = threadIdx.x & 31;
+    const int s = (threadIdx.x >> 5) * StreamsPerWarp + lane / F, f = lane % F;
+    const int d = blockIdx.x * F + f;
+    const int row = s * H + d;
+    const std::uint8_t* w = w_up + (std::int64_t) row * R;
+    for (int t0 = 0; t0 < columns; t0 += TMax) {
+        const int n = min(TMax, columns - t0);
+        // one E4M3 scale a rank vector over its 256 values, then its codes (finish_small_down's rounding)
+#pragma unroll
+        for (int t = 0; t < TMax; ++t) {
+            if (t >= n) continue;
+            const float* l = lo + (std::int64_t) (t0 + t) * R;
+            constexpr int Per = R / kHc86UpThreads;   // 256 rank values over the CTA's threads
+            float v[Per];
+            float maximum = 0;
+#pragma unroll
+            for (int k = 0; k < Per; ++k) {
+                v[k] = l[Per * threadIdx.x + k];
+                maximum = fmaxf(maximum, fabsf(v[k]));
+            }
+            maximum = block_max_broadcast<kHc86UpThreads>(maximum);
+            const float sc = maximum > 0 ? maximum / 448.F : 0.F;
+            const float inv = sc > 0 ? 1.F / sc : 0.F;
+            slo[t] = sc;
+#pragma unroll
+            for (int k = 0; k < Per; ++k)
+                qlo[t * R + Per * threadIdx.x + k] =
+                    hc86_e4m3_pair(__nv_cvt_float_to_fp8(v[k] * inv, __NV_SATFINITE, __NV_E4M3)).x;
+        }
+        __syncthreads();
+        float dot[TMax];
+#pragma unroll
+        for (int t = 0; t < TMax; ++t) dot[t] = 0;
+        // the row's codes decoded once, then every token's rank vector against them
+#pragma unroll 4
+        for (int i = 0; i < R; i += 16) {
+            float wv[16];
+            hc86_decode16(streaming_load(reinterpret_cast<const uint4*>(w + i)), wv);   // read once, not cached
+#pragma unroll
+            for (int t = 0; t < TMax; ++t) {
+                if (t >= n) continue;
+                const float4 a0 = load_vec<float4>(qlo + (std::int64_t) t * R + i);
+                const float4 a1 = load_vec<float4>(qlo + (std::int64_t) t * R + i + 4);
+                const float4 a2 = load_vec<float4>(qlo + (std::int64_t) t * R + i + 8);
+                const float4 a3 = load_vec<float4>(qlo + (std::int64_t) t * R + i + 12);
+                const float av[16]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                                   a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+#pragma unroll
+                for (int k = 0; k < 16; ++k) dot[t] = fmaf(wv[k], av[k], dot[t]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TMax; ++t) {
+            if (t >= n) continue;
+            gates[t][s][f] = sigmoid(dot[t] * slo[t] * __bfloat162float(w_up_scales[row]));
+        }
+        __syncthreads();
+        // the mix in the scalar route's order: stream 0's gate first, then 1, 2, 3
+        if (threadIdx.x < F) {
+            const int fd = blockIdx.x * F + threadIdx.x;
+            for (int t = 0; t < n; ++t) {
+                float acc = 0;
+#pragma unroll
+                for (int ss = 0; ss < G::kStreams; ++ss)
+                    acc = fmaf(gates[t][ss][threadIdx.x],
+                               __bfloat162float(normalized[(std::int64_t) (t0 + t) * K + ss * H + fd]), acc);
+                mixed[(std::int64_t) (t0 + t) * H + fd] = acc * .25F;
+            }
+        }
+        __syncthreads();
+    }
 }
 
 // Whether this device's kernels are the ones below (a card below sm_90 has no FP8 tensor cores and no TMA).
@@ -1061,6 +1157,22 @@ decltype(auto) with_mode(Mode m, F&& f) {
     case Mode::None: return f.template operator()<Mode::None>();
     case Mode::Block: return f.template operator()<Mode::Block>();
     default: return f.template operator()<Mode::Parts>();
+    }
+}
+
+// The sm_86 kernels run the window's tokens together: up to eight a launch (a wider window runs the same kernels in
+// groups of eight, the same values because a token's arithmetic does not depend on the group it is in).
+template <class F>
+void with_columns(int columns, F&& f) {
+    switch (columns < 8 ? columns : 8) {
+    case 1: f.template operator()<1>(); break;
+    case 2: f.template operator()<2>(); break;
+    case 3: f.template operator()<3>(); break;
+    case 4: f.template operator()<4>(); break;
+    case 5: f.template operator()<5>(); break;
+    case 6: f.template operator()<6>(); break;
+    case 7: f.template operator()<7>(); break;
+    default: f.template operator()<8>(); break;
     }
 }
 
@@ -1190,27 +1302,30 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
 // The read on the sm_86 route: the combine (and, with `inject` rows, the injection dots) or (`up`) the up product alone.
 // `route_down`: also the down product (the stream route's kernels are launched a stage at a time by their test).
 void launch_hc86(const Read& r, Mode mode, const Scratch& s, cudaStream_t stream, bool down = true, bool up = true) {
-    using Sg = Segment<16, 16>;
     const int m = r.in.columns;
-    const std::uint8_t* ucodes = s.codes;
-    const float* uscales = s.controls;
     if (down) {
         with_mode(mode, [&]<Mode M>() {
             hc86_combine<M><<<m * G::kStreams, 256, 0, stream>>>(r.in, s.codes, s.controls, s.normalized);
         });
         FP8_TMA_CUDA_CHECK(cudaGetLastError());
         if (r.inject != nullptr) {
-            hc86_inject<<<m, 256, 0, stream>>>(s.normalized, r.inject, r.inject_out);
+            hc86_inject<<<dim3((unsigned) m, G::kStreams), 256, 0, stream>>>(s.normalized, r.inject, r.inject_out);
             FP8_TMA_CUDA_CHECK(cudaGetLastError());
         }
-        hc86_down<<<m * (G::kRank / 8), 256, 0, stream>>>(ucodes, uscales, r.down.codes,
-                                                          reinterpret_cast<const Bf*>(r.down.scales), s.partials);
+        with_columns(m, [&]<int TMax>() {
+            const dim3 grid(G::kRank);
+            hc86_down<TMax><<<grid, kHc86DownThreads, 0, stream>>>(s.codes, s.controls, r.down.codes,
+                                                               reinterpret_cast<const Bf*>(r.down.scales), s.partials, m);
+        });
         FP8_TMA_CUDA_CHECK(cudaGetLastError());
     }
     if (up) {
-        const dim3 grid(G::kWidth / 256, (unsigned) m);
-        hc86_up<<<grid, 256, 0, stream>>>(s.partials, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), s.normalized,
-                                          r.mixed);
+        with_columns(m, [&]<int TMax>() {
+            const dim3 grid(G::kWidth / kHc86UpFeatures);
+            hc86_up<TMax><<<grid, kHc86UpThreads, 0, stream>>>(s.partials, r.up.codes,
+                                                           reinterpret_cast<const Bf*>(r.up.scales), s.normalized,
+                                                           r.mixed, m);
+        });
         FP8_TMA_CUDA_CHECK(cudaGetLastError());
     }
 }
