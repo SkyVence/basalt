@@ -46,10 +46,18 @@ __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("{\n.reg .pred done;\nwait_%=:\n"
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
                  "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
                  : "memory");
+#else
+    // sm_80+: the parity wait spun on the test form (try_wait.parity, and its sleep, need sm_90)
+    asm volatile("{\n.reg .pred done;\nwait_%=:\n"
+                 "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+                 "@!done bra wait_%=;\n}\n" ::"r"(smem_u32(b)), "r"(phase)
+                 : "memory");
+#endif
 }
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
@@ -58,8 +66,13 @@ __device__ __forceinline__ void bar_arrive(uint64_t* b) {
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
 }
-// a stage's generic-proxy reads ordered before its async-proxy refill
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+// a stage's generic-proxy reads ordered before its async-proxy refill (a bulk copy's proxy, so sm_90 only: a stage
+// refilled by cp.async needs no such fence)
+__device__ __forceinline__ void fence_reads() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+}
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
 /// GU: smem rows [0, ROWS / 2) are gate rows, the rest the same up rows; A rows g and g + 8 are gate and up row 8 w + g.
@@ -264,7 +277,9 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
             bar_init(full + s, 32 * C::PW + 1);   // the producer lanes' copies and the header
             bar_init(empty + s, C::CW);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
 }
 
@@ -276,7 +291,7 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
 template<int K, class C>
 __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayout L, const void* __restrict__ X,
                                                         uint16_t* __restrict__ H) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
     uint64_t* empty = full + C::NS;
@@ -304,7 +319,7 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
 template<int K, class C>
 __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                      float* __restrict__ out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
     uint64_t* empty = full + C::NS;

@@ -493,7 +493,16 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+#else
+                // sm_86 has no bulk prefetch: a 16-byte read of every 128-byte line brings the line into L2 (the whole
+                // segment is read once here, the packs' rows being 16-byte aligned)
+                for (uint64_t q = 0; q < (take & ~15ull); q += 128) {
+                    const uint4 w = __ldcg(reinterpret_cast<const uint4*>(src + q));
+                    acc ^= w.x ^ w.y ^ w.z ^ w.w;
+                }
+#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;

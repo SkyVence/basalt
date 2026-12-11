@@ -166,6 +166,28 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
                plan_of(p), layout_of(e), xh, h);
 }
 
+// Whether NVFP4's tiles may use expert_tma.cuh's pipeline (the bulk copies and the transaction barriers need sm_90).
+// Below it, expert_tile.cuh's cp.async kernels serve the same formats with an entry's bits the same (expert_tile.cuh's).
+bool tma_tiles() {
+    static bool known[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static int done[64] = {};
+    if (done[dev] == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            major = 0;
+        }
+        known[dev] = major >= 9;
+        done[dev] = 1;
+    }
+    return known[dev];
+}
+
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
         (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
@@ -192,6 +214,12 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
+    if (!tma_tiles()) {   // below sm_90: expert_tile.cuh's cp.async kernels on the same f16 rows
+        rows_xh(layout_of(e), x, rows, xh, nullptr, nullptr, 0, s);
+        gate_up_layout(layout_of(e), e.n_expert, p, xh, h, s);
+        return;
+    }
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     if (p.pairs < kWideGateUp) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
@@ -200,6 +228,13 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
     }
+#else
+    // sm_86: expert_tma.cuh's pipelined kernels need TMA (sm_90).  expert_tile.cuh's cp.async kernels carry the same
+    // bits (an entry's bits do not depend on the tile shape), so the rows are packed here and the layout launches run.
+    const NativeExpertLayout L = layout_of(e);
+    rows_xh(L, x, rows, xh, nullptr, nullptr, 0, s);
+    gate_up_layout(L, e.n_expert, p, xh, h, s);
+#endif
     check("moe gate_up_tile");
 }
 
@@ -225,8 +260,17 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
+    if (!tma_tiles()) {   // below sm_90: expert_tile.cuh's cp.async kernels
+        down_layout(layout_of(e), e.n_expert, p, h, y, stream);
+        return;
+    }
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
     else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
+#else
+    // sm_86: the same reason as gate_up_tile (expert_tma.cuh is sm_90); the layout launches' bits are its own
+    down_layout(layout_of(e), e.n_expert, p, h, y, stream);
+#endif
     check("moe down_tile");
 }
 
