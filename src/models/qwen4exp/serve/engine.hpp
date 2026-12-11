@@ -316,6 +316,18 @@ private:
     std::vector<Swap> ahead_swaps_;
     bool ahead_ready_{}, ahead_across_{}, ahead_sat_{};
     size_t ahead_base_{}, ahead_cap_{}, ahead_satn_{};
+    // A round whose copies went out at the end of the previous window (the verifier's served hook), applied at the
+    // next round_begin: its experts are resident for the very next window, and every window can start a round.  Only
+    // rounds whose victims all already have their RAM copy take this path - nothing waits on a copy out.
+    struct FastSwap { int32_t layer, in, slot; };
+    std::vector<FastSwap> fast_swaps_{};
+    bool fast_pending_{};
+    cudaEvent_t fast_ev_{};
+    uint64_t fast_bytes_{};
+    void served_fast_round();
+    void arm_fast_round();
+    bool fast_round_commit();
+    bool fast_round_eligible() const;
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};

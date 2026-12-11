@@ -12,6 +12,18 @@ drafts' outcomes, never the clock, so greedy output is the same run to run for t
 different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in several
 slots still depend on when each arrives.
 
+### The fast round (one card, one running slot)
+
+When a round's victims all keep their bytes in the RAM copy, nothing has to be copied out: the evicted experts are simply marked
+non-resident and their slot is overwritten. The server takes that case at the end of the previous window, after the last layer's
+ring is served: the incoming experts are copied in on the refill stream while the commit and the drafts run, and the next window's
+start only waits for those copies and publishes the new table. The experts are therefore resident for the very next window, and
+every window can start a round instead of every third one. The last layer is left out (its kernels may still be reading their
+slots), and the path is off with a layer split, a peer tier, more than one running slot, or when a victim is not in RAM
+(that round keeps the three-window steps). Which experts move is still the ranking's decision, so the fast round changes only *when* a copy lands, never *which*
+expert is routed; a session's greedy output stays deterministic, but it can differ from a run with the fast round off because
+the placement differs.
+
 ## Settings
 
 | Setting | Default | Trade-off |
