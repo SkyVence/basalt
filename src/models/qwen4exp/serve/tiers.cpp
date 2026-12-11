@@ -193,7 +193,7 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
+    if (fast_pending_ || !batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
     const SwapRankInput input = rank_input();
     const size_t base = (size_t) o.adapt_swaps;
     ahead_across_ = xq_across;
@@ -203,6 +203,102 @@ void Engine::rank_ahead() {
     ahead_in_.take(input);
     ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
     ahead_ready_ = true;
+}
+
+// The fast round: one card, the adaptive tier on, nothing in flight and a single running slot (the lone-slot
+// pipeline's other chain may have a window out, whose slots are not safe to overwrite).
+bool Engine::fast_round_eligible() const {
+    return batch_adapt && adapt_fast && !multi_gpu && !pipe_batch_on && slots_running_ <= 1 && xq_stage == 0 &&
+           !fast_pending_ && !peer.valid() && xpeers.empty() && !host_res.empty();
+}
+
+// Arm the verifier's end-of-window hook: it decides whether this window can start a fast round.
+void Engine::arm_fast_round() {
+    if (adapt_fast && !multi_gpu && !pipe_batch_on && slots_running_ <= 1 && !host_res.empty())
+        ver.set_served_hook([this] { served_fast_round(); });
+}
+
+// Called at the end of a window, after the host served its last layer's ring (Verifier::set_served_hook): the
+// window's routings are counted, layers 0..n-2 have finished and no window runs until the next round_begin, so a
+// round's incoming experts can be copied into their slots NOW.  The copies run through the commit and the drafts,
+// and the next round_begin only has to wait for them and publish the new residency table: the experts are resident
+// for the very next window, and every window can start a round instead of every third one.  Only a round whose
+// victims all already have their RAM copy takes this path - then nothing waits on a copy out, and the victim is
+// simply marked non-resident.  The last layer is left out: its kernels may still be reading their slots.
+void Engine::served_fast_round() {
+    if (!fast_round_eligible() || (ba_win + 1) % o.adapt_every != 0) return;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const size_t base = (size_t) o.adapt_swaps;
+    const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
+    const size_t saturation = base * (size_t) kSatRatio;
+    const SwapRankInput input = rank_input();
+    xq_saturated = rank_swaps(input, xq_across, base, cap, saturation, ranked_swaps_);
+    // the counts the ranking read are spent, as xq_round spends them after planning
+    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
+    for (float& v : drive.d.usage) v *= fast_decay;
+    fast_swaps_.clear();
+    fast_bytes_ = 0;
+    const int32_t last = (int32_t) g.n_layers - 1;
+    for (const Swap& s : ranked_swaps_) {
+        if (s.layer == last || s.lout == last) continue;   // that layer's kernels may still be reading their slots
+        const size_t in = (size_t) s.layer * g.n_expert + s.in;
+        const size_t out = (size_t) s.lout * g.n_expert + s.out;
+        const int32_t slot = host_res[out];
+        if (slot < 0 || host_res[in] >= 0) continue;
+        // no copy out: the victim's expert must be in the RAM copy already (and stays there)
+        if (!src.complement_ready() || !src.has_resident(s.lout, s.out)) continue;
+        const uint8_t* b = srcp->blob(s.layer, s.in);
+        if (b == nullptr) continue;
+        const size_t bytes = (size_t) lay.blob_size(s.layer, s.in);
+        if (lay.has_per_expert(s.layer) && xcache.slot_offsets() != nullptr) {
+            const uint64_t* soff = xcache.slot_offsets();
+            const uint64_t sc = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
+            if (bytes > sc) continue;
+        }
+        if (cudaMemcpyAsync(xcache.device_slot(slot), b, bytes, cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;   // what went out stays; the commit publishes only the copies that succeeded
+        }
+        host_res[out] = basalt::core::kNotResident;   // the next ranking sees it gone, as xq_round's victims
+        fast_swaps_.push_back({(int32_t) s.layer, (int32_t) s.in, slot});
+        fast_bytes_ += bytes;
+        if (fast_swaps_.size() >= cap) break;
+    }
+    if (fast_swaps_.empty()) return;
+    if (cudaEventRecord(fast_ev_, adapt_stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        // the copies already went out: land them before anything can read the table they change
+        (void) cudaStreamSynchronize(adapt_stream);
+        fast_pending_ = true;
+        fast_round_commit();
+        return;
+    }
+    fast_pending_ = true;
+    ba_swaps += (int64_t) fast_swaps_.size();
+    ++ba_rounds;
+}
+
+// The fast round's copies have landed: publish its incoming experts (and the victims' departure, taken at the served
+// hook) in one residency upload before the next window launches.  Called from xq_round, so the window that follows
+// uses them.
+bool Engine::fast_round_commit() {
+    if (!fast_pending_) return true;
+    fast_pending_ = false;
+    if (!sync_event(fast_ev_, "adaptive fast round sync")) {
+        fast_swaps_.clear();
+        return false;
+    }
+    const bool timing = basalt::core::diagnostics().decode_timing;
+    for (const FastSwap& s : fast_swaps_) {
+        host_res[(size_t) s.layer * g.n_expert + s.in] = s.slot;
+        srcp->release(s.layer, s.in);   // in VRAM now: RAM not needed
+    }
+    if (timing) adapt_in_bytes.fetch_add(fast_bytes_, std::memory_order_relaxed);
+    xq_swapped += (int64_t) fast_swaps_.size();
+    fast_swaps_.clear();
+    fast_bytes_ = 0;
+    res_upload();
+    return true;
 }
 
 bool Engine::adapt() {
@@ -320,6 +416,11 @@ void Engine::xq_settle() {
 bool Engine::xq_round() {
     xq_settle();
     const bool timing = basalt::core::diagnostics().decode_timing;
+    if (fast_pending_) {   // the copies issued at the end of the last window: publish them and stop
+        if (!fast_round_commit()) return false;
+        arm_fast_round();
+        return true;
+    }
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
     const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
@@ -433,11 +534,13 @@ bool Engine::xq_round() {
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
+    arm_fast_round();
     return true;
 }
 
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
 bool Engine::xq_advance(bool wait) {
+    arm_fast_round();
     if (xq_stage == 0) return true;
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
@@ -597,6 +700,7 @@ bool Engine::xq_advance(bool wait) {
 bool Engine::xq_drain() {
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
+    if (!fast_round_commit()) return false;
     xq_settle();
     return true;
 }
@@ -626,6 +730,16 @@ int Engine::init_tiers() {
         basalt::log::error("basalt serve", "cannot create the refill event");
         return 1;
     }
+
+    // the fast round's copies (issued at the end of a window) and the residency table they publish at the next one
+    fast_ev_ = nullptr;
+    if (cudaEventCreateWithFlags(&fast_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        basalt::log::error("basalt serve", "cannot create the fast round's event");
+        return 1;
+    }
+    fast_pending_ = false;
+    fast_swaps_.clear();
+    arm_fast_round();
 
     // the peer's swaps land a window after their copies are queued, so no window waits for a copy
     peer_landing = false;
