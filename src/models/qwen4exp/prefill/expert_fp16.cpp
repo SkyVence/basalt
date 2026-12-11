@@ -12,6 +12,16 @@
 namespace basalt::prefill {
 using namespace detail;
 
+// gemm.cu: pin this thread's next FP16 product shapes at the width the routed experts run at, not a full window's
+// (one algorithm per shape, so #132 still holds).  The experts' products are the only ones at these widths.
+void gemm_expert_pin(bool on);
+namespace {
+struct ExpertPinScope {
+    ExpertPinScope() { gemm_expert_pin(true); }
+    ~ExpertPinScope() { gemm_expert_pin(false); }
+};
+}  // namespace
+
 // The blob of the expert order[j] holds where the dequantizer can read it, or null when it must be streamed
 const uint8_t* Prefill::Run::Chunk::Experts::Group::resident_blob(size_t j) {
     const int32_t e = order[j];
@@ -85,6 +95,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
     if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+    ExpertPinScope expert_pin;
     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
     swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
     m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);

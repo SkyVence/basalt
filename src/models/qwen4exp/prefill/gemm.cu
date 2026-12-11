@@ -210,6 +210,12 @@ cublasHandle_t g_prepared[16] = {};
 // then differ from a pinned width's.  The plan is shared by every stage's Gemm, so a peer prompt stage that
 // --diag-main-card-bits asks to match the main card runs it too, at every width.
 constexpr int64_t PIN_T = 512;
+// The routed experts' products run at tens to a few hundred rows (a 4k-token chunk over 256 experts, top-8, gives
+// about 128), where the algorithm cuBLAS picks for a 512-row window is a poor fit (on sm_86: a 128x128 tile at ~82 us
+// against ~25 us for the one the 128-row heuristic returns).  Their shapes pin at a width they actually run at; still
+// one algorithm per shape, so #132 holds.  A separate cache entry keeps them from colliding with a dense product of the
+// same shape.
+constexpr int64_t PIN_T_EXPERT = 128;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
 struct PinnedWidth {
@@ -231,12 +237,14 @@ struct Pinned {
 };
 
 std::mutex g_pin_mu;
-std::map<std::tuple<int, int64_t, int64_t, int64_t>, Pinned> g_pinned;
+std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t>, Pinned> g_pinned;   // (type, N, K, ldy, pin_T)
 cublasLtHandle_t g_pin_lt = nullptr;   // made on the main card (CUDA 0): the heuristic runs there
+// Set around the expert products (see f16's caller): their shapes pin at PIN_T_EXPERT, everything else at PIN_T.
+thread_local bool t_expert_pin = false;
 
-Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
+Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws, int64_t pin_t) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy)];
+    Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy, pin_t)];
     if (p.tried) return p;
     p.tried = true;
     int cur = 0;
@@ -252,8 +260,8 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
               cublasLtMatrixLayoutCreate(&p.a, dt, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS;
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    ok = ok && cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) PIN_T, K) == CUBLAS_STATUS_SUCCESS &&
-         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) PIN_T, ldy) == CUBLAS_STATUS_SUCCESS &&
+    ok = ok && cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) pin_t, K) == CUBLAS_STATUS_SUCCESS &&
+         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) pin_t, ldy) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
              CUBLAS_STATUS_SUCCESS;
@@ -336,6 +344,10 @@ detail::PleWarmGate& ple_warm_gate() {
 }
 
 }  // namespace
+
+// The routed experts' products (compute_fp16) run at small widths: pin their shapes at a width they run at.  Scoped by
+// the caller; only affects the algorithm a shape pins the first time it is seen.
+void gemm_expert_pin(bool on) { t_expert_pin = on; }
 
 bool Gemm::prepare_handle(std::string& err) {
     int dev = 0;
@@ -550,7 +562,7 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
         // unless the diagnostic asks it to read with the main card's bits, as before.
-        Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
+        Pinned& p = pinned(type, N, K, ldy, ws_bytes_, t_expert_pin ? PIN_T_EXPERT : PIN_T);
         if (p.ok && p.need_ws <= ws_bytes_) {
             const PinnedWidth w = pinned_layouts(p, (cublasLtHandle_t) lt_, device_, type, N, K, T, ldy);
             if (w.b != nullptr && w.ok && w.need_ws <= ws_bytes_) {
