@@ -67,41 +67,64 @@ STQ/EXL3 trellis. Its cards, in order of use:
 
 ```sh
 bin/basalt serve /models/Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 \
-  --drafter mtp --ple-io direct
+  --drafter dflash2 --ple-io direct --vram-reserve-mib 300
 ```
 
-`--kv nvfp4` is Blackwell tensor-core code; on Ampere use `--kv int8` (the pack's recommended format anyway). The
-experts that do not fit in 8 GB stay in host RAM and are read over PCIe.
+- `--kv int8`: `--kv nvfp4` is Blackwell tensor-core code. int8 is the pack's recommended format anyway.
+- `--vram-reserve-mib 300`: the default reserve leaves VRAM unused that the expert cache can take on an 8 GB card. 1024 to
+  300 gave +10% decode and +25% prefill. 128 measures the same but turns off the deferred checkpoint buffer.
+- `--drafter dflash2` (the pack's default on one card) is faster than `--drafter mtp` on this build: see the table below.
+  MTP uses about 0.5 GiB less VRAM.
+- `--vision dynamic` works: the image encoder waits in pinned RAM (864 MiB) and borrows expert-cache slots only while it
+  reads an image. A 1280x800 image (1,000 tokens) encodes in 0.3 s; decode right after it is back to normal.
+- Every MiB of VRAM other programs hold comes out of the expert cache. A headless boot (no desktop, ~17 MiB used at idle)
+  measured +20% decode over a KDE session holding ~2.3 GiB.
+- The experts that do not fit in VRAM stay in page-locked host RAM (9.8 GiB for this pack). If RAM is short at start the
+  engine reads the rest from the SSD ("experts on SSD" in the start line), which is much slower: leave ~12 GiB free.
 
-## Status
+## Optimizations on this branch
 
-Build: `ninja -C build-sm86` is green for `-DBASALT_MODELS=qwen4exp -DCMAKE_CUDA_ARCHITECTURES=86` (CUDA 13.5.1,
-GCC 13.3), and `bin/basalt` loads the 8 GB STQ pack on an RTX 3070 and answers coherently.
+The first working port (`70f23ce`) ran the published fallbacks. These commits make the Ampere paths fast:
 
-Measured on this machine (Ryzen 7 9800X3D, 32 GB DDR5-6000, RTX 3070 at 220 W, desktop using ~2.4 GiB VRAM so ~4.3 GiB
-free at start), pack `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt`, `--kv int8 --ple-io direct --drafter mtp
---vram-reserve-mib 1024`, `basalt-bench --seed 1 -r 2`:
+| Commit | Change | Effect on this machine |
+| --- | --- | --- |
+| `e1d8f2e` | `fp8_gemm`: the row-scaled E4M3 projection on an sm_86 tensor-core tile instead of a warp-per-row FP32 dot | part of the prefill gain below |
+| `aa41411` | prefill: pin the routed experts' cublasLt algorithm at 128 rows | prefill ~600 to ~3,200 tok/s at 16K (with `e1d8f2e`) |
+| `171823a` | `hc86_down/up/inject` (hyper-connection decode) read each matrix once per window; `exl3_pair_rows_v8` drops its L2 prefetch below sm_90 | decode +23% |
+| `304cfe6` | the adaptive expert tier's swap round is issued at the end of the previous window, not at the start of the next | decode +2% |
 
-| test | tok/s | accept % | draft len |
-| --- | ---: | ---: | ---: |
-| pp16384 | 431 ± 6 | - | - |
-| tg conv | 62 ± 2 | 72.9 | 1.83 |
-| tg struct | 74 ± 1 | 79.0 | 2.79 |
-| tg prose | 62 ± 1 | 63.1 | 1.05 |
+Tried and rejected (no commit): CPU expert-pool changes (pinning, burst sizes; within noise end to end), a fused EXL3
+prefill GEMM (faster alone, -15% end to end).
 
-VRAM while running: 6.7 GiB used of 8.0 (1.1 GiB free above the reserve). The engine keeps 9.4 GiB of experts
-page-locked in host RAM and ~990 expert blobs (0.9 GiB) in the card's cache, swapping the hottest; this machine's PCIe
-4.0 x16 link probes at 26.9 GB/s, so decode is mostly the CPU/RAM expert tier (a 60% CPU share in prompt reads).
+## Measured
 
-Generate, same pack, `--max-context 2048 --spec 2`:
+Ryzen 7 9800X3D (8 cores, AVX-512), 32 GB DDR5-6000, RTX 3070 8 GB at 220 W, PCIe 4.0 x16 (26.9 GB/s), Linux 7.3,
+driver 620.73, CUDA 13.5. Pack `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt`, `--kv int8 --ple-io direct --vram-reserve-mib 300
+--max-context 32768`, `basalt-bench -p 16384 -t conv,struct,prose --seed 1 -r 2`, KDE session open (~1.5 GiB VRAM used by
+other programs), engine at `304cfe6`:
 
-```
-prompt  : 760 6511 314 9338 369              ("The capital of France is")
-output  : 11751 13 561 6511 314 9564 369 ... (" Paris. The capital of Germany is Berlin. The capital of Italy is Rome. ...")
-decode 36.4 tok/s, prefill 17.3 tok/s (4 tokens)
-```
+| Drafter | pp16384 | tg conv | tg struct | tg prose |
+| --- | ---: | ---: | ---: | ---: |
+| none (`--spec 0`) | 3,447 | 79 | 81 | 82 |
+| MTP (`--drafter mtp`) | 3,188 | 105 (acc 70%, len 1.5) | 139 (77%, 2.8) | 106 (62%, 1.1) |
+| DFlash 2 (`--drafter dflash2`) | 3,503 | 124 (70%, 2.8) | **281** (94%, 6.8) | 108 (60%, 1.5) |
 
-`--kv nvfp4` is the Blackwell tensor-core KV format; on Ampere use `--kv int8` (the pack's recommended format anyway).
+With MTP at `--max-context 70000`: pp65536 3,060 tok/s (prefill holds its rate to 64K).
+
+The first port (`70f23ce`, `--vram-reserve-mib 1024`, same machine, MTP): pp16384 431, tg 62 / 74 / 62.
+
+Against llama.cpp on the same machine (its own UD-IQ2_M GGUF, so not the same weights; tuned `-fa on -t 8`, best of a
+decode-tuned and a prefill-tuned setup, the repository's own OpenAI-compatible harness): Basalt decodes about 1.5x and
+reads prompts about 1.7x faster at 32K; at 256K context in a simulated coding-agent session (tool calls, real source
+files) llama.cpp's decode falls from 60 to 23 tok/s while Basalt's stays above 130.
+
+## How this port relates to other sm_86 work
+
+- `giocom/basalt-3060X2` (branch `sm86-rtx3060`, Basalt 0.6.2) is an independent sm_86 port, validated on 2x RTX 3060.
+  `ildargiv/basalt-3060-12gb` packages it for one 3060 12 GB on Windows with a GGUF UD-Q4_K_M pack; it changes no
+  kernels and keeps the unfused MoE tail and mid-chain fallbacks.
+- This branch is Basalt 0.7.2, ported separately, with the optimizations above. It is tested with the STQ-trellis packs
+  only; GGUF (Q4_K and other K-quant) expert packs have not been run on it.
 
 ## What is still Blackwell-only on this branch
 

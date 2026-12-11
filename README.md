@@ -1,5 +1,10 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> **This fork (`sm86-rtx3070` branch):** Basalt ported to Ampere (compute capability 8.6, RTX 30-series) for
+> Qwen4-35B-A3B with the community STQ packs, tuned on an RTX 3070 8 GB: about 3,200 tok/s prompt reading and
+> 105-280 tok/s decode with DFlash 2. Build, changes, numbers and limits: [docs/sm86-port.md](docs/sm86-port.md).
+> Not affiliated with upstream; the Blackwell path is unchanged.
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
