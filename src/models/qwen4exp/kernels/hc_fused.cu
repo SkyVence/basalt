@@ -218,7 +218,10 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
+    // sm_86: mbarrier.init's state is visible to the block after its barrier (every caller has one)
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
@@ -226,8 +229,14 @@ __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
 __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
     unsigned done = 0;
     while (!done) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done) : "r"(smem_u32(bar)), "r"(ph) : "memory");
+#else
+        // sm_86: the parity wait spun on the test form (try_wait.parity needs sm_90)
+        asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+                     : "=r"(done) : "r"(smem_u32(bar)), "r"(ph) : "memory");
+#endif
     }
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
@@ -255,10 +264,19 @@ __device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x,
 }
 __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 16-byte aligned, multiple of 16
     const char* c = (const char*) p;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     for (size_t o = 0; o < bytes; o += 65536) {
         const unsigned sz = (unsigned) (bytes - o < 65536 ? bytes - o : 65536);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
+#else
+    // sm_86: no bulk prefetch; a 128-byte line's first 16 bytes bring the line into L2 all the same
+    for (size_t o = 0; o < bytes; o += 128) {
+        const uint4 w = __ldcg(reinterpret_cast<const uint4*>(c + o));
+        if (w.x == 0x9e3779b9u && w.y == 0x85ebca6bu && w.z == 0xc2b2ae35u && w.w == 0x27d4eb2fu)
+            asm volatile("" ::: "memory");   // (keeps the loads: never true)
+    }
+#endif
 }
 // DBG: the bench's phase times (a separate instantiation of the kernel); otherwise no code at all
 template <bool DBG>
@@ -487,13 +505,36 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
         return true;
     }
     if (lane == 0) {
-        const CUtensorMap* m = w.row0 < LR ? &tm[0] : &tm[2];
-        const int y = (w.row0 < LR ? w.row0 : 0) + 4 * warp;
         uint64_t* bar = &bars[warp];
         const bool i8 = w.row0 < LR && a.i8_down != nullptr;   // int8-row codes: their scales are read from global memory
+        const int y = (w.row0 < LR ? w.row0 : 0) + 4 * warp;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        const CUtensorMap* m = w.row0 < LR ? &tm[0] : &tm[2];
         mbar_expect_tx(bar, 4 * (CN_W + (i8 ? 0 : CN_SB)));
         tma_2d(smem + 4 * warp * CN_W, m, w.hs * (CN_W / 8), y, bar);
         if (!i8) tma_2d(smem + CN_WB + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
+#else
+        // sm_86: the same packed boxes, copied here (four rows of CN_W bytes, then the four scale rows), and the
+        // barrier's arrival once they are in (the transaction count TMA would complete)
+        {
+            char* dst = smem + 4 * warp * CN_W;
+            const char* src = reinterpret_cast<const char*>(w.q) + (size_t) y * D + (size_t) w.hs * CN_W;
+            for (int r = 0; r < 4; ++r)
+                for (int o = 0; o < CN_W; o += 16)
+                    *reinterpret_cast<uint4*>(dst + r * CN_W + o) =
+                        *reinterpret_cast<const uint4*>(src + (size_t) r * D + o);
+            if (!i8) {
+                char* ds = smem + CN_WB + warp * CN_SWT;
+                const char* ss = reinterpret_cast<const char*>(w.s) + (size_t) y * (D / G8 * 2) +
+                                 (size_t) w.hs * CN_SB;
+                for (int r = 0; r < 4; ++r)
+                    for (int o = 0; o < CN_SB; o += 16)
+                        *reinterpret_cast<uint4*>(ds + r * CN_SB + o) =
+                            *reinterpret_cast<const uint4*>(ss + (size_t) r * (D / G8 * 2) + o);
+            }
+            mbar_arrive(bar);
+        }
+#endif
     }
     return true;
 }
@@ -773,10 +814,35 @@ static_assert(128 + UPSC_B + HC * UPCM_SL * 4 + (UPCM_SL * UPGB8 > UPCM ? UPCM_S
 
 // Thread 0: the slice's 8-bit rows (32 slots per stream from column c0; slots past the slice hold other columns or
 // zeros) and their scales in up_smem's chunk layout, completing on bar.
-__device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar, bool i8) {
+__device__ void hc_up_tma(const HcFusedArgs& a, UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm,
+                          uint64_t* bar, bool i8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     mbar_expect_tx(bar, UPCM + (i8 ? 0 : HC * UPCM_SL * SU8 * 2));
     tma_4d(smem, &tm[0], 0, sl.c0, 0, 0, bar);
     if (!i8) tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
+#else
+    // sm_86: the same layouts, copied here: 16-byte k-chunk kc of slot 32 stream + col at ((kc * HC + stream) *
+    // UPCM_SL + col) * 16, and the scales at slot * SU8; the barrier's arrival stands for the transaction count
+    {
+        const char* q = reinterpret_cast<const char*>(i8 ? a.i8_up : a.q_up);
+        for (int kc = 0; kc < LR / 16; ++kc)
+            for (int stream = 0; stream < HC; ++stream)
+                for (int col = 0; col < UPCM_SL; ++col)
+                    *reinterpret_cast<uint4*>(smem + ((size_t) (kc * HC + stream) * UPCM_SL + col) * 16) =
+                        *reinterpret_cast<const uint4*>(q + (size_t) kc * 16 + (size_t) (sl.c0 + col) * LR +
+                                                        (size_t) stream * N * LR);
+        if (!i8) {
+            const char* sbase = reinterpret_cast<const char*>(a.s_up);
+            for (int stream = 0; stream < HC; ++stream)
+                for (int col = 0; col < UPCM_SL; ++col)
+                    for (int o = 0; o < SU8 * 2; o += 16)
+                        *reinterpret_cast<uint4*>(reinterpret_cast<char*>(sc + (size_t) (32 * stream + col) * SU8) + o) =
+                            *reinterpret_cast<const uint4*>(sbase + (size_t) (sl.c0 + col) * SU8 * 2 +
+                                                            (size_t) stream * N * SU8 * 2 + o);
+        }
+        mbar_arrive(bar);
+    }
+#endif
 }
 
 // Before the down items are done: R' for the slice and R' * w_norm.
@@ -1170,6 +1236,7 @@ constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per wa
 // code takes registers from the other's
 template <int T, bool DBG, bool I8>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // the down and up tiles arrive by bulk copies (sm_90)
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t bars[2];   // the up slice's copy, the router rows
     __shared__ __align__(8) uint64_t dbars[WARPS];   // the down items' rows, per warp
@@ -1233,7 +1300,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
             uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
             float* const s_udw = reinterpret_cast<float*>(reinterpret_cast<char*>(sc8) + UPSC_B);   // the slots' row scales
-            if (tid == 0) hc_up_tma(sl, smem, sc8, &tms[4], &bars[0], I8);   // ahead of R'
+            if (tid == 0) hc_up_tma(a, sl, smem, sc8, &tms[4], &bars[0], I8);   // ahead of R'
             if (I8 && tid < HC * UPCM_SL) {   // the slots' row scales, ahead of the wait
                 const int c = tid / UPCM_SL, dd = tid - c * UPCM_SL;
                 s_udw[tid] = dd < sl.nc ? __ldg(reinterpret_cast<const float*>(a.i8_up + (size_t) D * LR) + c * N + sl.c0 + dd) : 0.0f;
@@ -1349,6 +1416,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             __threadfence();
         }
     }
+#else
+    __trap();   // (hc_fused_read refuses a card below sm_90 before any launch)
+#endif
 }
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -2122,6 +2192,27 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
 void hc_fused_read_a3b(const HcFusedArgs& a, void* stream);
 #define HC_FUSED_DISPATCH 1
 #endif
+// Whether the reads below can run here: their down and up tiles arrive by the bulk copies (TMA) and the transaction
+// barriers of sm_90.  The 2048-wide FP8 chain of hc_fp8_mix.cu covers a card below it (the pack's hc_fp8 rows).
+// One copy per width: hc_fused_a3b.cu includes this file, so the name must not leave the translation unit.
+static bool tma_read_ok() {
+    static int known[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (known[dev] == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            major = 0;
+        }
+        known[dev] = major >= 9 ? 2 : 1;
+    }
+    return known[dev] == 2;
+}
+
 void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
 #ifdef HC_FUSED_DISPATCH
     if (a.n_embd == 2048) {   // the 2048-wide shape: the pack's hc_fp8 rows read as NInfer's FP8 mix chain, else the 8-bit copies' read built at that width
@@ -2133,6 +2224,12 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         return;
     }
 #endif
+    if (!tma_read_ok()) {
+        basalt::log::error("basalt",
+                           "hc_fused_read: a card below sm_90 has no TMA for the 8-bit read of %d-wide hyper-connections; "
+                           "its pack needs the hc_fp8 copies (hc_fp8_mix.cu)", a.n_embd);
+        std::exit(1);
+    }
 #ifdef HC_FUSED_VARIANT
     if (a.w_router != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: the router part is built at Flash-Next's width only");
