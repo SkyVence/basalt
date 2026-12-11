@@ -649,12 +649,17 @@ void MID_FN(mid_chain_init)() {
     MidDev& d = mid_dev();
     if (d.checked) return;
     d.checked = true;
-    int dev = 0, optin = 0, sms = 0;
+    int dev = 0, optin = 0, sms = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
-        basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    // a card below sm_90 has no bulk copy (TMA) and no transaction barrier: the chain's ring is built on both, so the
+    // layer runs as the unfused kernels (dense_tc_pair, the recurrence, dense_tc), which carry the same bits
+    if (!hc_fused_supported() || major < 9 || sms < kMidMinCtas || optin < SMEM_MAX) {
+        basalt::log::warn("basalt", "mid_chain: device not covered (%d.%d, %d SMs, %d B optin smem; need sm_90, %d, %d): the unfused kernels run",
+                          major, minor, sms, optin, kMidMinCtas, SMEM_MAX);
         return;
     }
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
