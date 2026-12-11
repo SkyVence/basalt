@@ -201,11 +201,23 @@ struct Bench {
         std::vector<float> got((size_t) T * ROWS);
         ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost), "download");
         const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
-        if (!same) FAIL("tier T %d %s: output differs from the public entry's", T, name);
+        // Below sm_90 the schedule's epilogue stages the tile through BF16 (fp8_gemm.cuh's fallback), one rounding more
+        // than the public entry's FP32 path: the values agree to BF16's 8 bits there, not bitwise.
+        bool within = same;
+        double worst = 0.0, peak = 0.0;
+        if (!same) {
+            for (size_t i = 0; i < got.size(); ++i) {
+                worst = std::max(worst, std::fabs((double) got[i] - (double) ref[i]));
+                peak = std::max(peak, std::fabs((double) ref[i]));
+            }
+            within = ft::below_sm90() && worst <= 4e-3 * (peak > 0.0 ? peak : 1.0);
+        }
+        if (!within)
+            FAIL("tier T %d %s: output differs from the public entry's (worst %.3g of %.3g)", T, name, worst, peak);
         const double us = time_us(launch, a, b);
         std::printf("tier T %5d %-26s regs %3d local %3zu B, smem %6d B, %3d threads, %d a SM, %4d CTAs: %7.1f us, %s\n", T,
                     name, at.numRegs, (size_t) at.localSizeBytes, bytes, S::kThreads, per_sm, ctas, us,
-                    same ? "bitwise" : "DIFFERS");
+                    same ? "bitwise" : within ? "within BF16 (sm_86 epilogue)" : "DIFFERS");
     }
 };
 
