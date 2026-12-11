@@ -15,7 +15,16 @@ __device__ __forceinline__ uint32_t kv4_e4m3_code(float v) {
 }
 
 __device__ __forceinline__ float kv4_e4m3_value(uint32_t q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3)));
+#else
+    // sm_86 has no E4M3 conversion instruction: a code's sign, exponent and mantissa are an f16's bits 15 and 12..7,
+    // which is the value times 2^-8 (subnormals become f16 subnormals) and *2^8 is exact (the largest code is 448)
+    const uint32_t h = ((q & 0x80u) << 8) | ((q & 0x7fu) << 7);
+    const float v = __half2float(*reinterpret_cast<const __half*>(&h)) * 256.0f;
+    if ((q & 0x7fu) == 0x7fu) return __int_as_float(0x7fc00000);   // 0x7F / 0xFF are NaN, as the hardware gives
+    return v;
+#endif
 }
 
 // the nearest E2M1 code (magnitudes 0 .5 1 1.5 2 3 4 6 as 0..7, bit 3 the sign), ties to even
