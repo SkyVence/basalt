@@ -178,27 +178,65 @@ constexpr int kAmThreads = 1024;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define AM_CLUSTER 1
 #else
-#define AM_CLUSTER 0     // older targets: a trap, never launched (sample_greedy_cluster checks)
+#define AM_CLUSTER 0     // older targets: the same CTAs, exchanging through global memory (AmParts)
 #endif
-#if AM_CLUSTER
+
+// Where the CTAs of one token meet when the card (or the code) has no thread-block clusters and no distributed shared
+// memory: kAmCtas (value, index) slots per token and a count of the CTAs that have stored.  The LAST CTA of a token
+// merges the slots - the merge is a total order, so the token is the cluster kernel's bit for bit - and puts the
+// count back to zero for the next launch.  Allocated per (device, stream) by am_scratch.
+struct AmParts {
+    float* val = nullptr;
+    int* idx = nullptr;
+    int* cnt = nullptr;
+};
+
 __device__ __forceinline__ void am_take(float s, int v, float& bv, int& best) {
     if (s > bv) { bv = s; best = v; }
 }
 __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best) {
     if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
 }
+#if !AM_CLUSTER
+// this CTA's pair into the token's slots; true on the CTA that arrived last, which has to merge them
+__device__ __forceinline__ bool am_store(const AmParts& p, int t, unsigned rank, float bv, int best) {
+    __shared__ int last;
+    if (threadIdx.x == 0) {
+        p.val[(size_t) t * kAmCtas + rank] = bv;
+        p.idx[(size_t) t * kAmCtas + rank] = best;
+        __threadfence();   // the pair before the arrival that publishes it
+        last = atomicAdd(&p.cnt[t], 1) == kAmCtas - 1 ? 1 : 0;
+        if (last) p.cnt[t] = 0;
+    }
+    __syncthreads();
+    __threadfence();       // the last CTA's count read is an acquire for every stored pair
+    return last != 0;
+}
+// every slot of the token, merged in rank order from the "no candidate" pair
+__device__ __forceinline__ void am_collect(const AmParts& p, int t, int n_vocab, float& bv, int& best) {
+    bv = __int_as_float(0xff800000);
+    best = n_vocab;
+    for (int q = 0; q < kAmCtas; ++q)
+        am_merge(p.val[(size_t) t * kAmCtas + q], p.idx[(size_t) t * kAmCtas + q], bv, best);
+}
 #endif
-// grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads
+
+// grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1) where the card has clusters, kAmThreads threads
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
-                                                                            int n_vocab, int* __restrict__ out) {
-#if AM_CLUSTER
+                                                                            int n_vocab, int* __restrict__ out,
+                                                                            AmParts parts) {
     __shared__ float sv[32];
     __shared__ int si[32];
+#if AM_CLUSTER
     __shared__ float cv[kAmCtas];    // on CTA 0: each CTA's result
     __shared__ int ci[kAmCtas];
     unsigned rank;
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
+#else
+    (void) parts;
+    const unsigned rank = blockIdx.x;
+#endif
     const float* l = logits + (size_t) blockIdx.y * n_vocab;
     float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate", as in sampler_greedy_kernel
     int best = n_vocab;
@@ -223,6 +261,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         for (int off = 16; off > 0; off >>= 1)
             am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
     }
+#if AM_CLUSTER
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");   // CTA 0 runs
     if (threadIdx.x == 0) {
         uint64_t a;
@@ -242,8 +281,14 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
     }
 #else
-    (void) logits; (void) n_vocab; (void) out;
-    __trap();
+    // the cluster's slots in global memory: every CTA stores, the last one merges (in rank order) and writes the token
+    if (!am_store(parts, blockIdx.y, rank, bv, best)) return;
+    if (threadIdx.x == 0) {
+        float mv;
+        int mi;
+        am_collect(parts, blockIdx.y, n_vocab, mv, mi);
+        out[blockIdx.y] = (mi < n_vocab) ? mi : 0;
+    }
 #endif
 }
 
@@ -254,17 +299,22 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
                                                                                      int n_vocab,
                                                                                      const int32_t* __restrict__ map,
                                                                                      int* __restrict__ out,
-                                                                                     float* __restrict__ probs) {
-#if AM_CLUSTER
+                                                                                     float* __restrict__ probs,
+                                                                                     AmParts parts) {
     __shared__ float sv[32];
     __shared__ int si[32];
-    __shared__ float cv[kAmCtas];
-    __shared__ int ci[kAmCtas];
     __shared__ float part[32];
     __shared__ int pick;
+#if AM_CLUSTER
+    __shared__ float cv[kAmCtas];
+    __shared__ int ci[kAmCtas];
     unsigned rank;
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
+#else
+    (void) parts;
+    const unsigned rank = blockIdx.x;
+#endif
     const float* l = logits + (size_t) blockIdx.y * n_vocab;
     float bv = __int_as_float(0xff800000);
     int best = n_vocab;
@@ -289,6 +339,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
         for (int off = 16; off > 0; off >>= 1)
             am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
     }
+#if AM_CLUSTER
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
     if (threadIdx.x == 0) {
         uint64_t a;
@@ -307,6 +358,17 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
             am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
         if (lane == 0) pick = (best < n_vocab) ? best : 0;
     }
+#else
+    // the cluster's slots in global memory; the last CTA of the token merges them and is the one that continues (the
+    // same single CTA the cluster kernel's CTA 0 is)
+    if (!am_store(parts, blockIdx.y, rank, bv, best)) return;
+    if (threadIdx.x == 0) {
+        float mv;
+        int mi;
+        am_collect(parts, blockIdx.y, n_vocab, mv, mi);
+        pick = (mi < n_vocab) ? mi : 0;
+    }
+#endif
     __syncthreads();
     const int id = pick;
     // row_top_prob_kernel's loop and reductions, unchanged
@@ -322,10 +384,6 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
         probs[blockIdx.y] = 1.0f / tot;
         out[blockIdx.y] = map != nullptr ? map[id] : id;
     }
-#else
-    (void) logits; (void) n_vocab; (void) map; (void) out; (void) probs;
-    __trap();
-#endif
 }
 
 // ---- the sampled list, in selection order ----
@@ -1927,6 +1985,69 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
     }
 }
 
+// The cluster-free argmax's exchange buffer (AmParts), per (device, stream) and never freed: kAmCtas slots and an arrival
+// count per token, the count zero between launches because the token's last CTA resets it.  Grows once, to the widest
+// row count the engine samples.
+bool am_scratch(void* stream, int n_tokens, AmParts& parts) {
+    struct Slot {
+        int device;
+        void* stream;
+        float* val;
+        int* idx;
+        int* cnt;
+        int tokens;
+    };
+    static std::mutex mu;
+    static std::vector<Slot> slots;
+    static std::vector<void*> retired;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    Slot* slot = nullptr;
+    for (Slot& s : slots)
+        if (s.device == device && s.stream == stream) slot = &s;
+    if (slot == nullptr) {
+        slots.push_back({device, stream, nullptr, nullptr, nullptr, 0});
+        slot = &slots.back();
+    }
+    if (slot->tokens >= n_tokens) {
+        parts.val = slot->val;
+        parts.idx = slot->idx;
+        parts.cnt = slot->cnt;
+        return true;
+    }
+    size_t n = slot->tokens > 0 ? 2 * (size_t) slot->tokens : (size_t) n_tokens;   // a wider window grows it once
+    if (n < (size_t) n_tokens) n = (size_t) n_tokens;
+    float* val = nullptr;
+    int* idx = nullptr;
+    int* cnt = nullptr;
+    if (cudaMalloc(&val, n * kAmCtas * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&idx, n * kAmCtas * sizeof(int)) != cudaSuccess ||
+        // zeroed in the stream's own order: a non-blocking stream does not wait for the legacy stream
+        cudaMalloc(&cnt, n * sizeof(int)) != cudaSuccess ||
+        cudaMemsetAsync(cnt, 0, n * sizeof(int), (cudaStream_t) stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (val != nullptr) cudaFree(val);
+        if (idx != nullptr) cudaFree(idx);
+        if (cnt != nullptr) cudaFree(cnt);
+        return false;
+    }
+    if (slot->val != nullptr) retired.push_back(slot->val);
+    if (slot->idx != nullptr) retired.push_back(slot->idx);
+    if (slot->cnt != nullptr) retired.push_back(slot->cnt);
+    slot->val = val;
+    slot->idx = idx;
+    slot->cnt = cnt;
+    slot->tokens = (int) n;
+    parts.val = val;
+    parts.idx = idx;
+    parts.cnt = cnt;
+    return true;
+}
+
 }  // namespace
 
 size_t sampler_wide_bytes(int n_vocab) {
@@ -1972,9 +2093,23 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         cudaGetLastError();
         ok[dev] = runs ? 1 : 2;
     }
-    if (ok[dev] != 1) return false;
+    if (ok[dev] != 1) {
+        // No thread-block clusters on this card (or none in the code): the same CTAs meet in global memory (AmParts),
+        // which needs an allocation, so a stream under capture takes the one-block kernel instead.
+        AmParts parts;
+        if (stream_capturing(stream) || !am_scratch(stream, n_tokens, parts)) return false;
+        sampler_greedy_cluster_kernel<<<dim3(kAmCtas, (unsigned) n_tokens, 1), kAmThreads, 0, (cudaStream_t) stream>>>(
+            logits, n_vocab, out, parts);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "sample_tokens cluster fallback launch: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
+    AmParts no_parts;
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out, no_parts);
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -2015,10 +2150,23 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         cudaGetLastError();
         ok[dev] = runs ? 1 : 2;
     }
-    if (ok[dev] != 1) return false;
+    if (ok[dev] != 1) {
+        // as in sample_greedy_cluster: the CTAs' pairs in global memory, merged by the last CTA of the token
+        AmParts parts;
+        if (stream_capturing(stream) || !am_scratch(stream, n_tokens, parts)) return false;
+        sampler_greedy_top_prob_cluster_kernel<<<dim3(kAmCtas, (unsigned) n_tokens, 1), kAmThreads, 0,
+                                                (cudaStream_t) stream>>>(logits, n_vocab, map, out, probs, parts);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "sample_greedy_top_prob fallback launch: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
+    AmParts no_parts;
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_top_prob_cluster_kernel, logits, n_vocab, map, out,
-                                             probs);
+                                             probs, no_parts);
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
         std::exit(1);

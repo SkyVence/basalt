@@ -22,6 +22,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <vector>
 #include "basalt/log.hpp"
 
 namespace cg = cooperative_groups;
@@ -437,29 +439,31 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
         }
     }
-    if constexpr (!SPLIT) {
-        if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
-            float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+    // every row kept: the commit's state and conv history, from registers.  SPLIT too: the split kernels are what an
+    // sm_8x build runs in place of the cluster ones, and a.state_out is one of the cluster kernel's outputs.
+    if (a.state_out != nullptr) {
+        float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
-            float* oh = a.state_out + (size_t) S * a.h_v * S;
-            const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
-                const int src = T + j;
-                float v = src < 3 ? h[src < 3 ? src : 0] : 0.0f;
+        for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
+        float* oh = a.state_out + (size_t) S * a.h_v * S;
+        const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
+            const int src = T + j;
+            float v = src < 3 ? h[src < 3 ? src : 0] : 0.0f;
 #pragma unroll
-                for (int t = 0; t < MAXT; ++t)
-                    if (src >= 3 && t == src - 3) v = x[t];
-                return v;
-            };
+            for (int t = 0; t < MAXT; ++t)
+                if (src >= 3 && t == src - 3) v = x[t];
+            return v;
+        };
 #pragma unroll
-            for (int j = 0; j < 3; ++j) {
-                if (rank == 0 && head < hm.nkl) {
-                    oh[cq * 3 + j] = last3(hq, xq, j);
-                    oh[ck * 3 + j] = last3(hk, xk, j);
-                }
-                if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
+        for (int j = 0; j < 3; ++j) {
+            if (rank == 0 && head < hm.nkl) {
+                oh[cq * 3 + j] = last3(hq, xq, j);
+                oh[ck * 3 + j] = last3(hk, xk, j);
             }
+            if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
         }
+    }
+    if constexpr (!SPLIT) {
 #if !DM_REC_NO_CLUSTERS
         // every rank's sums of squares, pushed into every rank's shared memory (every rank has started: the gates' barrier)
         // before one cluster barrier
@@ -548,6 +552,37 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+}
+#else  // DM_REC_NO_CLUSTERS
+// Below sm_90 there are no thread-block clusters, so the three cluster kernels are never launched: the host side of this
+// file runs the split kernels instead (dec_gdn_rec -> rec_split_kernel + rec_norm_kernel, dec_gdn_rec_seg ->
+// dec_gdn_gates + rec_split_seg_kernel + rec_norm_kernel, the same bits).  They stay declared so every launch in this
+// translation unit compiles for every card, and trap if a launch elsewhere reaches one.
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+    (void) a; (void) T;
+    __trap();
+}
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
+    (void) a; (void) T;
+    __trap();
+}
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
+                                                    const SegDst* dst, size_t off_c, size_t off_hv) {
+    (void) a0; (void) rows; (void) state_off; (void) dst; (void) off_c; (void) off_hv;
+    __trap();
+}
+#endif  // !DM_REC_NO_CLUSTERS
+
+// the split recurrence over a window wider than kDecMaxT rows (the wide dense one, n_embd 5120): a separate instantiation
+// because rec_block's shared memory no longer fits the static limit
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_split32_kernel(const DecRecArgs a, int T) {
+    extern __shared__ __align__(16) unsigned char dyn_smem[];
+    auto& sm = *reinterpret_cast<RecSmem<NJ, 32, true>*>(dyn_smem);
+    rec_block<32, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
@@ -801,7 +836,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
@@ -835,6 +869,76 @@ static int mapped_heads(const DecRecArgs& a) {
 
 bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
 
+// Thread-block clusters (distributed shared memory, barrier.cluster, cluster launches): the card's and the code's, per
+// device.  Below cc 9.0 - or with code built only for it - the recurrence runs as its split kernels instead, the same
+// bits (gdn_window.hpp).
+static bool dec_gdn_clusters_ok() {
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (ok[dev] == 0) {
+        int major = 0;
+        cudaFuncAttributes fa{};
+        const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          major >= 9 && cudaFuncGetAttributes(&fa, rec_kernel<2, 8>) == cudaSuccess &&
+                          fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+        (void) cudaGetLastError();
+        ok[dev] = runs ? 1 : 2;
+    }
+    return ok[dev] == 1;
+}
+
+// Scratch for the cluster-free path's extra buffers (the segmented window's gates and the raw recurrence output), per
+// (device, stream, slot) and never freed; grown on demand.  A stream under capture may not cudaMalloc, so there the
+// buffer comes from the async pool and is given back at the end of the call.
+static float* gdn_scratch(int slot, size_t floats, void* stream, bool capturing) {
+    const cudaStream_t cs = (cudaStream_t) stream;
+    if (capturing) {
+        float* p = nullptr;
+        if (cudaMallocAsync(&p, floats * sizeof(float), cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        return p;
+    }
+    struct Slot {
+        int device;
+        void* stream;
+        int slot;
+        float* ptr;
+        size_t floats;
+    };
+    static std::mutex mu;
+    static std::vector<Slot> slots;
+    static std::vector<float*> retired;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    Slot* s = nullptr;
+    for (Slot& x : slots)
+        if (x.device == dev && x.stream == stream && x.slot == slot) s = &x;
+    if (s == nullptr) {
+        slots.push_back({dev, stream, slot, nullptr, 0});
+        s = &slots.back();
+    }
+    if (s->floats >= floats) return s->ptr;
+    float* p = nullptr;
+    if (cudaMalloc(&p, floats * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (s->ptr != nullptr) retired.push_back(s->ptr);
+    s->ptr = p;
+    s->floats = floats;
+    return p;
+}
+
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
 static void by_rows(int max_t, L launch) {
@@ -860,6 +964,44 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+    if (!dec_gdn_clusters_ok()) {
+        // cc < 9.0: the split recurrence (conv, gates, the delta rule; no clusters) and the gated norm in its own launch,
+        // the same bits.  The norm reads the raw output back from a.o, which this call may not have been given: then a.y
+        // lends it (each value is read and then written by one thread) or it comes from scratch.  A window wider than
+        // kDecMaxT rows (the wide dense one) is the 32-row split instantiation.
+        DecRecArgs ra = a;
+        bool async_scratch = false;
+        if (ra.o == nullptr) {
+            if (ra.y != nullptr) {
+                ra.o = ra.y;
+            } else {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                (void) cudaStreamIsCapturing(s, &cap);
+                async_scratch = cap == cudaStreamCaptureStatusActive;
+                ra.o = gdn_scratch(0, (size_t) n_tok * a.h_v * S, stream, async_scratch);
+                if (ra.o == nullptr) {
+                    basalt::log::error("basalt", "dec_gdn_rec: no scratch for the split recurrence");
+                    std::exit(1);
+                }
+            }
+        }
+        if (n_tok <= kDecMaxT) {
+            by_width<SplitK>(ra.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, ra, n_tok); });
+        } else {
+            constexpr size_t smem = sizeof(RecSmem<20, 32, true>);
+            static bool attr_set = false;
+            if (!attr_set) {
+                cudaFuncSetAttribute(rec_split32_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+                attr_set = true;
+            }
+            launch_pdl(rec_split32_kernel<20>, grid, block, smem, s, ra, n_tok);
+        }
+        dec_gdn_rec_norm(ra, n_tok, stream);
+        if (async_scratch) (void) cudaFreeAsync(ra.o, s);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec split: %s", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     if (n_tok > 16 && a.n_embd == 5120) {
         constexpr size_t smem = sizeof(RecSmem<20, 32>);
         static bool attr_set = false;
@@ -884,6 +1026,53 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     }
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+    if (!dec_gdn_clusters_ok()) {
+        // cc < 9.0: the window's gates in one launch, then the split segment kernels and the norm - dec_gdn_rec_seg_split,
+        // which the batch path runs too, the same bits.  Its gates are indexed by WINDOW row ([2 * window rows][h_v], as
+        // dec_gdn_gates lays them), and the raw output it hands the norm comes from scratch.  An unwritten row of the
+        // table is skipped by the kernel (j != 0), so the entries only size the buffers.
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        (void) cudaStreamIsCapturing(s, &cap);
+        const bool capturing = cap == cudaStreamCaptureStatusActive;
+        int n_tok = n_rows;   // `rows` lists one entry per window row: its rows are the window's
+        if (dst != nullptr) {
+            // `rows` lists segment firsts only, so the window is wider than n_rows: take its width from the table (a
+            // fallback path no caller of this build takes, and the table is small)
+            std::vector<SegRow> host((size_t) n_rows);
+            if (cudaMemcpyAsync(host.data(), rows, (size_t) n_rows * sizeof(SegRow), cudaMemcpyDeviceToHost, s) !=
+                    cudaSuccess) {
+                (void) cudaGetLastError();
+                basalt::log::error("basalt", "dec_gdn_rec_seg: cannot read the segment table");
+                std::exit(1);
+            }
+            if (cudaStreamSynchronize(s) != cudaSuccess) {
+                (void) cudaGetLastError();
+                basalt::log::error("basalt", "dec_gdn_rec_seg: cannot read the segment table");
+                std::exit(1);
+            }
+            for (const SegRow& r : host)
+                if (r.row0 + r.n > n_tok) n_tok = r.row0 + r.n;
+        }
+        DecRecArgs ra = a;
+        float* gates = gdn_scratch(1, (size_t) 2 * n_tok * a.h_v, stream, capturing);
+        if (ra.o == nullptr) {
+            if (ra.y != nullptr) ra.o = ra.y;
+            else ra.o = gdn_scratch(0, (size_t) n_tok * a.h_v * S, stream, capturing);
+        }
+        if (gates == nullptr || ra.o == nullptr) {
+            basalt::log::error("basalt", "dec_gdn_rec_seg: no scratch for the split recurrence");
+            std::exit(1);
+        }
+        dec_gdn_gates(a, n_tok, gates, stream);
+        dec_gdn_rec_seg_split(ra, rows, state_off, n_rows, max_n, n_tok, stream, dst, off_c, off_hv, gates);
+        if (capturing) {
+            (void) cudaFreeAsync(gates, s);
+            if (ra.o != a.o && ra.o != a.y) (void) cudaFreeAsync(ra.o, s);
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg split: %s", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
