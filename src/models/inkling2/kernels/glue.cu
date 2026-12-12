@@ -225,6 +225,9 @@ using prep::conv_in;
 // not stay in L2 through the projections and is read twice.
 constexpr int kKvAheadCells = 256;
 __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    (void) a;   // no bulk L2 prefetch below sm_90: the attention reads the cells itself
+#else
     const int p0 = a.kv_pos[0];
     if (a.ring_k && threadIdx.x < 3 * 3) {   // ring entry j = 1..3 positions back of the key, value and output rings
         const int j = threadIdx.x % 3 + 1, which = threadIdx.x / 3;
@@ -251,6 +254,7 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t take = min(kPiece, end - start);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
     }
+#endif
 }
 
 __global__ void __launch_bounds__(kThreads) mix_norm_kernel(MixNorm a) {

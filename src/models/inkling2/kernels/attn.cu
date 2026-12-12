@@ -1450,8 +1450,17 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
 // attn_split_kernel, and blocks 0..2 of the cluster merge one head each from the slices' shared memory as
 // attn_combine_kernel does: the same arithmetic in the same order as the three kernels. A longer window keeps the three:
 // each block would prepare up to all of its rows, and a cluster holds its idle slices' blocks.
+// The cluster attribute and distributed shared memory exist from sm_90 on: below it the kernel is compiled without them
+// as a trap and attention_window keeps the three kernels for every window.
 constexpr int kClusterSplits = 8;
 constexpr int kFusedRows = 3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define INK_FUSED_CLUSTER 0
+#define INK_FUSED_CLUSTER_DIMS
+#else
+#define INK_FUSED_CLUSTER 1
+#define INK_FUSED_CLUSTER_DIMS __cluster_dims__(1, 1, kClusterSplits)
+#endif
 
 // ROWS: the window rows a block may prepare (2 for windows of 1-2 rows, 3 for 3)
 template <int ROWS>
@@ -1464,7 +1473,11 @@ struct FusedSmem {
 };
 
 template <bool FP8, bool INT8, int ROWS, bool NVFP4 = false>
-__global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
+__global__ void INK_FUSED_CLUSTER_DIMS __launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
+#if !INK_FUSED_CLUSTER
+    (void) pa; (void) a;
+    __trap();
+#else
     namespace cg = cooperative_groups;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     FusedSmem<ROWS>& fs = *reinterpret_cast<FusedSmem<ROWS>*>(smem_raw);
@@ -1779,6 +1792,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // here is a GPU-scope fence that waits for the q8_1 stores to be acknowledged); the merging blocks' remote loads
     // are complete, their values are in the stores above
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
+#endif
 }
 
 int launch_splits(int64_t max_keys, int slices) {
@@ -2304,7 +2318,12 @@ void attention_decode_int8_test_set_slices(int slices) {
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream) {
     if (rows <= 0) return;
     const int fused_splits = (int) std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit);
-    if (!a.int8 || rows > kFusedRows || fused_splits > kClusterSplits || a.q8 == nullptr || a.seg.at.n > 0 ||
+#if BASALT_CUDA_CC < 90
+    constexpr bool kFusedHw = false;   // no thread-block clusters: attn_fused_kernel is a trap on this build
+#else
+    constexpr bool kFusedHw = true;
+#endif
+    if (!kFusedHw || !a.int8 || rows > kFusedRows || fused_splits > kClusterSplits || a.q8 == nullptr || a.seg.at.n > 0 ||
         a.seg.at_d != nullptr || mma_decode(a, rows, max_keys)) {
         decode_prepare(pa, rows, stream);
         attention_decode(a, rows, max_keys, scratch, nullptr, stream);
