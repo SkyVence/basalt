@@ -244,7 +244,8 @@ bool fp4_every_layer() {
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
-        if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
+        // a card without the FP4 tensor cores runs every NVFP4 layer on MMQ, whose buffers are then sized for whole chunks
+        if (!fp4::supported() || !lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
         for (size_t l = 0; l < lay.fmt.size(); ++l)
             if (!mp.layer[l] || lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
                 lay.fmt[l].tail == 0)

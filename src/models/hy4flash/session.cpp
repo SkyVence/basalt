@@ -565,7 +565,8 @@ public:
         const int64_t launch_rows = std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
         int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
         const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
-        const bool fp4_geom = R >= kFp4MinRows && g_.n_expert <= 512 &&
+        // without the FP4 tensor cores the NVFP4 experts take MMQ (layer_fp4_prompt is false with no FP4 buffers)
+        const bool fp4_geom = basalt::prefill::fp4::supported() && R >= kFp4MinRows && g_.n_expert <= 512 &&
                               (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
                               (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
                               (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;

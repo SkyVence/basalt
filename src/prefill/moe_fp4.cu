@@ -1588,6 +1588,8 @@ void require_fp4(const char* what) {
 
 }  // namespace
 
+bool supported() { return fp4_supported(); }
+
 bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
 
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {

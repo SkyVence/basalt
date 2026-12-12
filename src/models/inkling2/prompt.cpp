@@ -1135,7 +1135,8 @@ private:
     // as two FP4 terms (its rounding and the rounding of the rest, E4M3 scales per 16 under one token scale, about 8 bits;
     // one FP4 term costs KLD 0.0025 -> 0.0041), both through each weight fragment on one fp32 chain. Gate/up from the token
     // planes into H as the softcapped SwiGLU, H rounded per expert tile, then down into the pairs' rows.
-    bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
+    // (a card without the FP4 tensor cores runs the NVFP4 experts on MMQ, from the same blobs)
+    bool fp4_shape() const { return fp4::supported() && g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
     bool experts_mxfp8(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;

@@ -13,6 +13,10 @@ namespace basalt::prefill::fp4 {
 constexpr int kTileTokens = 64;
 constexpr int kMaxExperts = 16;   // experts per launch
 
+/// Whether the current card has the block-scaled FP4 tensor cores these products run on. Where it has not, a caller
+/// takes its MMQ products for NVFP4 experts, which read the same blobs.
+bool supported();
+
 /// Bytes of the activation planes for `rows` rows of `cols` values (multiple of 64: a last half k-tile is padded) split
 /// over up to `experts` segments, each padded to whole tiles.
 size_t a4_bytes(int64_t rows, int64_t cols, int experts);
