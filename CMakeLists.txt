@@ -1566,6 +1566,12 @@ target_include_directories(sm86_gdn_rec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(sm86_gdn_rec_test PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sm86_gdn_rec_test COMMAND sm86_gdn_rec_test)
 set_tests_properties(sm86_gdn_rec_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the register E4M3 / E2M1 conversions below sm_89 / sm_100 (fp4_cvt.cuh, expert_tile.cuh), every input
+add_executable(sm86_fp4_cvt_test tests/kernels/sm86_fp4_cvt_test.cu)
+target_include_directories(sm86_fp4_cvt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(sm86_fp4_cvt_test PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME sm86_fp4_cvt_test COMMAND sm86_fp4_cvt_test)
+set_tests_properties(sm86_fp4_cvt_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 if(BASALT_MODEL_QWEN4EXP)
 # hc8's down pass with one block per row group (the cluster+DSMEM route below sm_90)
 add_executable(sm86_hc8_test tests/kernels/sm86_hc8_test.cu)

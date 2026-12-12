@@ -77,8 +77,13 @@ __device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t&
 // The two E4M3 scale bytes of one raw NVFP4 block (db = the 16-bit pair, low byte = group 2b) as the FP16 pair
 // {s_2b, s_2b + 1}. E4M3 -> FP16 is exact, subnormals included.
 __device__ __forceinline__ __half2 nv4_scale_pair(uint32_t db) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) db, __NV_E4M3);
     return *reinterpret_cast<const __half2*>(&hr);   // the codes convert to their true E2M1 values: the scale stays raw
+#else
+    const uint32_t h = e4m3x2_f16x2(db & 0xffffu);   // the same pair in registers (no conversion instruction)
+    return *reinterpret_cast<const __half2*>(&h);
+#endif
 }
 
 }  // namespace basalt::kernels

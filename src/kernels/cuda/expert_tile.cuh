@@ -100,9 +100,8 @@ __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
 #else
-    // E4M3 -> f16 (exact, a software sequence below sm_89), then the same magnitude / NaN handling
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) ((x & 0xffu) * 0x0101u), __NV_E4M3);
-    d = *reinterpret_cast<const uint32_t*>(&h);
+    // E4M3 -> f16 in registers, branch free and exact (fp4_cvt.cuh), then the same magnitude / NaN handling
+    d = e4m3x2_f16x2((x & 0xffu) * 0x0101u);
     asm("{ .reg .b32 z; and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "+r"(d));
 #endif
     return d;
