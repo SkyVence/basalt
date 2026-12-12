@@ -1,7 +1,7 @@
 # The sm_86 port (Ampere, RTX 3070)
 
 This branch builds Basalt for a card of compute capability 8.6 (Ampere: RTX 30-series) and runs Qwen4-35B-A3B with the
-community STQ packs. Upstream builds for Blackwell only (sm_120 / sm_121); nothing here changes the Blackwell path, the
+community STQ packs; the other models build too (see below). Upstream builds for Blackwell only (sm_120 / sm_121); nothing here changes the Blackwell path, the
 alternative code is behind `#if BASALT_CUDA_CC < 90` or `#if __CUDA_ARCH__ < 890`.
 
 ## Building
@@ -118,22 +118,51 @@ decode-tuned and a prefill-tuned setup, the repository's own OpenAI-compatible h
 reads prompts about 1.7x faster at 32K; at 256K context in a simulated coding-agent session (tool calls, real source
 files) llama.cpp's decode falls from 60 to 23 tok/s while Basalt's stays above 130.
 
-## How this port relates to other sm_86 work
+## The other models on Ampere
 
-- `giocom/basalt-3060X2` (branch `sm86-rtx3060`, Basalt 0.6.2) is an independent sm_86 port, validated on 2x RTX 3060.
-  `ildargiv/basalt-3060-12gb` packages it for one 3060 12 GB on Windows with a GGUF UD-Q4_K_M pack; it changes no
-  kernels and keeps the unfused MoE tail and mid-chain fallbacks.
-- This branch is Basalt 0.7.2, ported separately, with the optimizations above. It is tested with the STQ-trellis packs
-  only; GGUF (Q4_K and other K-quant) expert packs have not been run on it.
+Every model builds for sm_86 (`-DBASALT_MODELS=all`). The cluster, TMA-prefetch and FP4-MMA code they use takes these
+routes below sm_90; nothing on this list has run on an Ampere card yet, so each needs its parity test there first.
+
+| Model | Blackwell code | Ampere route |
+| --- | --- | --- |
+| Inkling 2 | fused window attention (a 3-block cluster, int8 KV, up to 3 rows) | the unfused `decode_prepare` + `attention_decode` the other KV formats use (`inkling2_kv_int8_parity`) |
+| Inkling 2 | expert and KV read-ahead (`cp.async.bulk.prefetch.L2`) | no-ops: each step's loads go to memory directly |
+| DeepSeek-V4.1-Flash | indexer keys (one cluster per token, DSMEM reduction) | `index_key_one_kernel`: one block per token, same rows per warp and the same finish, so the same bits (`attn_index_parity`'s frozen hashes) |
+| DeepSeek-V4.1-Flash | FP8-cache indexer scores and level-2 marks on the FP4 MMA (sm_100+) | the scalar scorer reading the packed FP4 rows (`idx_score_kernel<true>`) and the scalar level-2 marks (`attn_index_parity`, `prefill_index_parity`) |
+| Qwen4 / Qwen3.8-Flash-Next, Inkling 2, Hy4-flash | NVFP4 expert prompt GEMMs (`moe_fp4`, block-scaled FP4 MMA) | MMQ on the same blobs: `fp4::supported()` is false below sm_90, so the layouts size MMQ buffers for whole chunks |
+
+The register conversions (`fp4_cvt.cuh`'s `e4m3x2_f16x2` / `e2m1x2_f16x2`, used for NVFP4 scales and codes below sm_89
+/ sm_100) are checked on every input by `sm86_fp4_cvt_test`.
+
+The Qwen3.6 / Qwen3.8-27B (`qwen35`), ERNIE-5.5-Flash and GLM-5.3-Flash code needed no source change to build.
 
 ## What is still Blackwell-only on this branch
 
 - The NVFP4 / MXFP8 expert tiles and their TMA pipelines: the engine never selects them below sm_90
   (`peer_experts.cpp`, `verify.hpp`'s `tile_type`), and `moe_fp4` / `moe_mxfp8` refuse with a message.
+- MXFP8 expert packs (Inkling 2, Gemma 4, Qwen4's MXFP8 layers): `moe_mxfp8` has no Ampere path and MMQ no MXFP8 type,
+  so their prompts stop with the refusal.
+- Gemma 4's MoE prompt: it needs `moe_fp4` or `moe_mxfp8`; MMQ's SwiGLU has no GELU form.
+- `fp4_dense` (the dense models' `--mlp-nvfp4` planes, Inkling 2's DFlash 2 drafter head): it refuses below sm_90.
 - The fused hyper-connection read (`hc_fused`) and the fused mid chain: below sm_90 they fall back to the unfused
   paths, which the engine logs as `mid_chain: device not covered ... the unfused kernels run`.
 - `fp8_a8_gemm_test`'s direct tile schedule: on sm_86 it is compared in values (its epilogue stages through BF16), not
   bits.  `dense_tc_parity` skips itself on Ampere ("needs thread-block clusters") while the engine's int8-row dense
   path (`dense_sk`) is used by the packs and runs.
+
+## Other Ampere / Ada ports
+
+| Fork | Base | What it has that this branch did not | Here |
+| --- | --- | --- | --- |
+| `giocom/basalt-3060X2` | 0.7.3, 2x RTX 3060 | NVFP4 / UE4M3 decode by `prmt` lookup instead of CUDA's software FP8 conversion (their claim: decode +6.5% on an NVFP4 pack) | taken for the scales (`nv4_scale_pair`, `ue4m3_f16x2` now use `e4m3x2_f16x2`); the E2M1 codes were already branch-free |
+| | | INT8 tensor-core `dense_tc` on sm_80 (their claim: +5%) | already here: every `dense_tc` layout has its `cp.async` path |
+| | | NVFP4 prompts on MMQ, Inkling attention guard | same idea, done with a runtime capability query |
+| `KurrynDev13/Basalt-Ada` | sm_89 | FP16 `m16n8k16` W4A16 NVFP4 GEMMs for `moe_fp4` and `fp4_dense`, MXFP8 on the sm_89 E4M3 MMA | not taken: needs Ampere scale decode and a card to validate; the MXFP8 part is sm_89-only |
+| `eluguzubusi403-byte/basalt-ampere` | 0.7.1 | exact NVFP4 MMA emulation on BF16, `moe_fp4` with `cp.async` rings | not taken: gated on `BASALT_CUDA_CC >= 900`, which no build defines, so it would also turn off the Blackwell paths |
+| `ildargiv/basalt-3060-12gb`, `cicalooo/basalt-linux-ampere` | 0.6.2 | packaging of giocom's earlier port | nothing to take |
+| `OlegVAkulov/basalt-mixed-gpu-inference` | 0.7.x | mixed-GPU peer patches (Inkling sm_86 peer, MMQ parity) | the Inkling peer guard is already here (`stream_hw_ok`) |
+
+giocom's DeepSeek-V4.1-Flash port compiles `mma16864_mxfp4` to nothing below sm_100 while the host still launches the
+tensor-core scorer, so an FP8 indexer cache scores garbage there; this branch routes it to the scalar scorer.
 
 Numbers are one machine's; the Blackwell tiles are faster than these fallbacks by design.
