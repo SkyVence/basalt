@@ -280,6 +280,15 @@ __global__ void compress_kernel(const float* __restrict__ ckv, const float* __re
 
 constexpr int kKeyBlocks = 8;                     // a cluster per token
 constexpr int kKeyRows = kIdxDim / kKeyBlocks;     // rows of the key per block, a warp each
+// Thread-block clusters arrive with sm_90: below it the key's rows are one block's (index_key_one_kernel) and the
+// cluster kernel is compiled without its attribute, as a trap.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define DS_KEY_CLUSTER 0
+#define DS_KEY_CLUSTER_DIMS
+#else
+#define DS_KEY_CLUSTER 1
+#define DS_KEY_CLUSTER_DIMS __cluster_dims__(kKeyBlocks, 1, 1)
+#endif
 
 // Stage: row `o` of the key's projection, one warp; lane l sums the inputs l, l + 32, ... in order.
 __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, const float* x, int o) {
@@ -293,13 +302,41 @@ __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, c
     return warp_sum(acc);
 }
 
+// The key's finish, by the block that holds all of its rows in y: the norm, the rotation and the row's store.
+__device__ __forceinline__ void index_key_finish(float* y, float* red, int t, int row, const int32_t* __restrict__ pos,
+                                                 int ratio, float eps, const float* __restrict__ norm_w,
+                                                 const float* __restrict__ freq, uint8_t* __restrict__ comp_ik,
+                                                 bool packed) {
+    const float v = threadIdx.x < kIdxDim ? y[threadIdx.x] : 0.f;
+    const float ss = block_sum(v * v, red);   // the threads past the key add zeros
+    const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
+    if (threadIdx.x < kIdxDim) y[threadIdx.x] = v * r * norm_w[threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x < kIdxDim) {
+        const int c = threadIdx.x;
+        float o = y[c];
+        if (c >= kIdxDim - kRopeDim) {
+            const int p = (c - (kIdxDim - kRopeDim)) >> 1;
+            float x0 = y[kIdxDim - kRopeDim + 2 * p], x1 = y[kIdxDim - kRopeDim + 2 * p + 1];
+            rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[p]);
+            o = (c & 1) ? x1 : x0;
+        }
+        put_idx(o, c, comp_ik, (size_t) row, packed);
+    }
+}
+
 // Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position. A cluster
 // of kKeyBlocks blocks per token splits the projection's rows; block 0 gathers them and finishes the key.
-__global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
+__global__ void DS_KEY_CLUSTER_DIMS __launch_bounds__(32 * kKeyRows)
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                  const int32_t* __restrict__ pos, int ratio, float eps,
                  const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
                  const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+#if !DS_KEY_CLUSTER
+    (void) comp_pre; (void) row_of; (void) pos; (void) ratio; (void) eps; (void) w; (void) norm_w; (void) freq;
+    (void) comp_ik; (void) packed;
+    __trap();
+#else
     const int t = blockIdx.y;
     const int row = row_of[t];
     if (row < 0) return;   // the whole cluster: it is one token's
@@ -318,22 +355,32 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
     if (rank == 0 && threadIdx.x < kIdxDim) y[threadIdx.x] = cl.map_shared_rank(part, threadIdx.x / kKeyRows)[threadIdx.x % kKeyRows];
     cl.sync();   // the other blocks' rows are read: they may go
     if (rank != 0) return;
-    const float v = threadIdx.x < kIdxDim ? y[threadIdx.x] : 0.f;
-    const float ss = block_sum(v * v, red);   // the threads past the key add zeros
-    const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
-    if (threadIdx.x < kIdxDim) y[threadIdx.x] = v * r * norm_w[threadIdx.x];
+    index_key_finish(y, red, t, row, pos, ratio, eps, norm_w, freq, comp_ik, packed);
+#endif
+}
+
+// The same key from one block a token (no clusters): warp w computes rows w, w + kKeyRows, ... (each row the same warp
+// sum as in the cluster), then finishes the key as block 0 of the cluster does.
+__global__ void __launch_bounds__(32 * kKeyRows)
+index_key_one_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
+                     const int32_t* __restrict__ pos, int ratio, float eps,
+                     const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
+                     const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+    const int t = blockIdx.y;
+    const int row = row_of[t];
+    if (row < 0) return;
+    __shared__ float x[kLatent];
+    __shared__ float y[kIdxDim];
+    __shared__ float red[32];
+    for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = comp_pre[(size_t) t * kLatent + i];
     __syncthreads();
-    if (threadIdx.x < kIdxDim) {
-        const int c = threadIdx.x;
-        float o = y[c];
-        if (c >= kIdxDim - kRopeDim) {
-            const int p = (c - (kIdxDim - kRopeDim)) >> 1;
-            float x0 = y[kIdxDim - kRopeDim + 2 * p], x1 = y[kIdxDim - kRopeDim + 2 * p + 1];
-            rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[p]);
-            o = (c & 1) ? x1 : x0;
-        }
-        put_idx(o, c, comp_ik, (size_t) row, packed);
+    const int warp = threadIdx.x >> 5;
+    for (int o = warp; o < kIdxDim; o += kKeyRows) {
+        const float p = index_key_row(w, x, o);
+        if ((threadIdx.x & 31) == 0) y[o] = p;
     }
+    __syncthreads();
+    index_key_finish(y, red, t, row, pos, ratio, eps, norm_w, freq, comp_ik, packed);
 }
 
 // ---- indexer --------------------------------------------------------------------------------------------------
@@ -360,7 +407,11 @@ __device__ __forceinline__ int eff_rows(const int32_t* pos, int n_tokens, int ra
 }
 
 // score[t][j] over j < n_comp for CacheFormat::Fp16 (only rows visible to a token of the call are written);
-// -inf where the row is not visible to the token or its block is not a candidate.
+// -inf where the row is not visible to the token or its block is not a candidate. PACKED: CacheFormat::Fp8's 80-byte
+// FP4p rows (E2M1 codes with a UE8M0 scale per 32), which the tensor-core scorers below read where the card has the
+// block-scaled FP4 MMA; on an older card this kernel scores them in fp32, the products the same (the queries are
+// rounded to the same E2M1 grid), summed in another order.
+template <bool PACKED>
 __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                                  const int32_t* __restrict__ pos, const uint8_t* __restrict__ ik, int n_comp,
                                  int ratio, int block_size, const uint8_t* __restrict__ blk_ok, int blk_ld,
@@ -386,16 +437,21 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
         float acc[kIdxHeads];
     #pragma unroll
         for (int h = 0; h < kIdxHeads; ++h) acc[h] = 0.f;
-        const uint8_t* row = ik + (size_t) j * (kIdxDim * 2);
+        const uint8_t* row = ik + (size_t) j * (PACKED ? kIdxRowBytes : kIdxDim * 2);
         for (int c = 0; c < kIdxDim / 8; ++c) {
             float k[8];
-            const uint4 u = reinterpret_cast<const uint4*>(row)[c];
-            const __half2* hp = reinterpret_cast<const __half2*>(&u);
+            if constexpr (PACKED) {
+                const uint32_t codes = reinterpret_cast<const uint32_t*>(row)[c];   // values 8c .. 8c + 7
+                rows::fp4p_values<8>(codes, row[kIdxDim / 2 + c / 4], k);
+            } else {
+                const uint4 u = reinterpret_cast<const uint4*>(row)[c];
+                const __half2* hp = reinterpret_cast<const __half2*>(&u);
     #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = __half22float2(hp[i]);
-                k[2 * i] = f.x;
-                k[2 * i + 1] = f.y;
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(hp[i]);
+                    k[2 * i] = f.x;
+                    k[2 * i + 1] = f.y;
+                }
             }
     #pragma unroll
             for (int h = 0; h < kIdxHeads; ++h) {
@@ -446,8 +502,24 @@ __device__ __forceinline__ void cp_wait() {
 
 // c += A (16 heads x 64 dims, E2M1 + UE8M0 scale per 32) * B (64 dims x 8 keys, same format).
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
+// The block-scaled FP4 MMA and conversions exist on the architecture-specific targets only (see fp4_cvt.cuh's
+// BASALT_E2M1_CVT_HW): elsewhere these are traps and indexer_rank scores the rows with idx_score_kernel<true>.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+#define DS_FP4_MMA 0
+#else
+#define DS_FP4_MMA 1
+#endif
+#if BASALT_CUDA_CC >= 100
+constexpr bool kFp4Mma = true;
+#else
+constexpr bool kFp4Mma = false;   // the host side of the same: the packed rows go through idx_score_kernel<true>
+#endif
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                                uint32_t sfa, uint32_t sfb) {
+#if !DS_FP4_MMA
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+#else
     constexpr uint16_t kId = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
@@ -455,11 +527,17 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
+#endif
 }
 
 // Pack 8 scaled floats into 8 consecutive E2M1 nibbles (even index in the low nibble, matching cache_rows.cuh).
 __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_s) {
     uint32_t out;
+#if !DS_FP4_MMA
+    (void) f0; (void) f1; (void) inv_s;
+    out = 0;
+    __trap();
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
@@ -471,6 +549,7 @@ __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_
         : "=r"(out)
         : "f"(f0.x * inv_s), "f"(f0.y * inv_s), "f"(f0.z * inv_s), "f"(f0.w * inv_s),
           "f"(f1.x * inv_s), "f"(f1.y * inv_s), "f"(f1.z * inv_s), "f"(f1.w * inv_s));
+#endif
     return out;
 }
 
@@ -1755,9 +1834,19 @@ namespace {
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,
                 cudaStream_t s) {
-    index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
-                                                                          a.idx_k_norm_w, a.rope_freq, a.comp_ik,
-                                                                          a.format == CacheFormat::Fp8);
+#if BASALT_CUDA_CC >= 90
+    constexpr bool kClusters = true;
+#else
+    constexpr bool kClusters = false;   // no thread-block clusters: a block a token
+#endif
+    if (kClusters)
+        index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps,
+                                                                              a.w_idx_k, a.idx_k_norm_w, a.rope_freq,
+                                                                              a.comp_ik, a.format == CacheFormat::Fp8);
+    else
+        index_key_one_kernel<<<dim3(1, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
+                                                                         a.idx_k_norm_w, a.rope_freq, a.comp_ik,
+                                                                         a.format == CacheFormat::Fp8);
     check_launch("index_key");
 }
 }  // namespace
@@ -1887,11 +1976,12 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
+    const bool packed = a.format == CacheFormat::Fp8;
+    if (kFp4Mma && packed && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
-    if (a.format == CacheFormat::Fp8) {
+    if (kFp4Mma && packed) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int sms = device_sms();
         if (n_tokens == 1) {
@@ -1913,9 +2003,9 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
             mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                         a.block_size, w.blk_ok);
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
-                                              a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
-                                              w.scores);
+        (packed ? idx_score_kernel<true> : idx_score_kernel<false>)<<<grid, 128, 0, s>>>(
+            w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+            a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale, w.scores);
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
@@ -2007,23 +2097,24 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     gemm_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, w.iw, stream);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
+    const bool packed = a.format == CacheFormat::Fp8;
+    if (kFp4Mma && packed && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
     if (a.mode == IndexMode::Level2) mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                           a.block_size, w.blk_ok);
-    // the fp16 cache keeps idx_score_kernel
-    if (a.format == CacheFormat::Fp8) {
+    // the fp16 cache (and the packed rows without the FP4 MMA) keeps idx_score_kernel
+    if (kFp4Mma && packed) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int gy = (n_tokens + kTcTok - 1) / kTcTok;
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
         launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
     } else {
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
-                                              a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
-                                              w_scale, w.scores);
+        (packed ? idx_score_kernel<true> : idx_score_kernel<false>)<<<grid, 128, 0, s>>>(
+            w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+            a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale, w.scores);
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
