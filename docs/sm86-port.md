@@ -60,7 +60,8 @@ STQ/EXL3 trellis. Its cards, in order of use:
   dot with the row scales in the epilogue.
 - `src/models/qwen4exp/kernels/dec_moe_peer_t_m{0,1}.cu`: the peer tier's FP4 tensor-core "tile" experts report "no
   tile" below sm_90; the peer tier keeps its q8_1 rows. The engine never asks for them on Ampere.
-- `src/prefill/mmq/mmq_common.cuh`: the MMQ kernels' floor drops from 8.9 to 8.6 (they only need `dp4a`).
+- `src/prefill/mmq/mmq_common.cuh`: the MMQ kernels' floor drops from 8.9 (they only need `dp4a`); upstream's Ampere peer support
+  (merged in) lowers it further, to 8.0.
 - `cmake/target_arch.cmake`: 8.6 and 8.9 accepted; no `a` suffix below sm_90.
 
 ## Running
