@@ -1,9 +1,11 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-> **This fork (`sm86-rtx3070` branch):** Basalt ported to Ampere (compute capability 8.6, RTX 30-series) for
-> Qwen4-35B-A3B with the community STQ packs, tuned on an RTX 3070 8 GB: about 3,200 tok/s prompt reading and
-> 105-280 tok/s decode with DFlash 2. Build, changes, numbers and limits: [docs/sm86-port.md](docs/sm86-port.md).
-> Not affiliated with upstream; the Blackwell path is unchanged.
+> **basalt-sm86** is a fork of [Basalt](https://github.com/jesdga95/basalt) by [jesdga95](https://github.com/jesdga95),
+> the original project; all credit for the engine goes there. This fork ports it to Ampere (compute capability 8.6,
+> RTX 30-series) for Qwen4-35B-A3B with the community STQ packs, tuned on an RTX 3070 8 GB: about 3,200 tok/s prompt
+> reading and 105-280 tok/s decode with DFlash 2. Build, changes, numbers and limits: [docs/sm86-port.md](docs/sm86-port.md).
+> Not affiliated with upstream, and the Blackwell path is unchanged: for Blackwell, use [the original project](https://github.com/jesdga95/basalt)
+> and report issues that are not about sm_86 there. The rest of this page follows upstream's README.
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
@@ -34,12 +36,12 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 ## Quick start
 
 Prebuilt Linux and Windows archives for x64 and Arm64 are attached to each
-[release](https://github.com/jesdga95/basalt/releases). On Windows, put the CUDA 13 runtime and cuBLAS libraries on `PATH` before starting `basalt.exe`. See [release archive requirements](docs/platforms.md#release-archives) for the architecture-specific runtime.
+[release](https://github.com/jesdga95/basalt/releases) of the original project (Blackwell builds; for sm_86, build this fork from source, see [docs/sm86-port.md](docs/sm86-port.md#building)). On Windows, put the CUDA 13 runtime and cuBLAS libraries on `PATH` before starting `basalt.exe`. See [release archive requirements](docs/platforms.md#release-archives) for the architecture-specific runtime.
 
 To build from source:
 
 ```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
+git clone https://github.com/SkyVence/basalt-sm86 && cd basalt-sm86
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
 cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
                                         # Windows: from an x64 VS 2022 prompt, an Arm64 machine from an Arm64 one
@@ -130,6 +132,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 
 ## Credits
 
+- **Basalt:** [jesdga95/basalt](https://github.com/jesdga95/basalt), the original project this fork is based on (MIT).
 - **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
