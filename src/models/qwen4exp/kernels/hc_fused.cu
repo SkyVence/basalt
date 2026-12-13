@@ -1951,6 +1951,7 @@ __global__ void __launch_bounds__(THREADS) hc_wide_upmix_hc8_kernel(const __grid
 // Wide router rows + optional xq/xq_sh quantization: reuses hc_router_rows<T> verbatim.
 template <int T>
 __global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_constant__ HcLaunch L, int base_t0) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // the router rows arrive by a bulk copy (sm_90)
     __shared__ __align__(128) uint16_t wsm[RT_MAX_ROWS * N];
     __shared__ float partials[32 * WARPS];
     __shared__ __align__(8) uint64_t bar;
@@ -1985,6 +1986,9 @@ __global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_co
         for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
             hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), dst, q, tid & 31);
     }
+#else
+    __trap();   // (hc_fused_read refuses a card below sm_90 before any launch)
+#endif
 }
 using WideRouterFn = void (*)(HcLaunch, int);
 constexpr WideRouterFn kWideRouter[MAXT] = {hc_wide_router_kernel<1>, hc_wide_router_kernel<2>, hc_wide_router_kernel<3>,
