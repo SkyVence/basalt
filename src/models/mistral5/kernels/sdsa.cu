@@ -153,6 +153,29 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
     idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+// Below the block-scaled FP8 tensor cores: E4M3 codes are exact in FP16, so each 32-wide K step is two m16n8k16 FP16
+// products on FP32 accumulators (their products exact).  A thread's A and B words carry K values 4t..4t+3 and
+// 16+4t..16+4t+3; the FP16 fragments take them as their K pairs (2t, 2t+1) and (2t+8, 2t+9) in both operands alike, a
+// permutation of K that leaves every dot product as it is.  The sums inside a product run in the FP16 unit's order.
+__device__ __forceinline__ uint32_t e4m3x2_f16x2(uint32_t two) {   // codes at bits 0..7 and 16..23
+    const uint32_t h = ((two & 0x007f007fu) << 7) | ((two & 0x00800080u) << 8);
+    const __half2 f = __hmul2(*reinterpret_cast<const __half2*>(&h), __half2_raw{0x5c00u, 0x5c00u});   // times 2^8
+    return *reinterpret_cast<const uint32_t*>(&f);
+}
+__device__ __forceinline__ uint32_t lo_pair(uint32_t w) { return e4m3x2_f16x2(__byte_perm(w, 0u, 0x4140)); }
+__device__ __forceinline__ uint32_t hi_pair(uint32_t w) { return e4m3x2_f16x2(__byte_perm(w, 0u, 0x4342)); }
+__device__ __forceinline__ void mma_f16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                        uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    mma_f16(c, lo_pair(a[0]), lo_pair(a[1]), hi_pair(a[0]), hi_pair(a[1]), lo_pair(b0), hi_pair(b0));
+    mma_f16(c, lo_pair(a[2]), lo_pair(a[3]), hi_pair(a[2]), hi_pair(a[3]), lo_pair(b1), hi_pair(b1));
+}
+#else
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -161,6 +184,7 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
 }
+#endif
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
 constexpr int kIdxHeads = 4;

@@ -38,6 +38,9 @@ struct StepArgs {
 };
 
 // Row blockIdx.y, its slice blockIdx.x of width / kSplit values (thread t its values t + kThreads k).
+// The cluster kernel (step, step_kernel) needs thread-block clusters (sm_90); a card below it runs step_rows_kernel for
+// every row count, the same sums in the same order.
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
 template <int Width>
 __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
     // A full slice has the same number of values on every lane. Only a partial slice needs bounds tests.
@@ -142,6 +145,7 @@ template <int Width>
 __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_kernel(const StepArgs a) {
     step<Width>(a, blockIdx.y, blockIdx.x);
 }
+#endif  // sm_90 and up
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
@@ -269,12 +273,17 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     if (n_reads == 1 && reads[0].out_mx)
         bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     else if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
         bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
     }
+#else
+    else   // no clusters below sm_90: a block a row at every row count, the same sums in the same order
+        bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+#endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
 }

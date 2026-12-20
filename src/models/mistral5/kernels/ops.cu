@@ -584,6 +584,9 @@ __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cv
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
 }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+// a staged row is one transaction: the producer announces its bytes and the bulk copies complete them
+constexpr bool kScanTx = true;
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
 }
@@ -603,6 +606,33 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
                  "r"(bytes), "r"(su32(b))
                  : "memory");
 }
+#else
+// sm_80 / sm_86: no bulk copies or transaction counts.  Each producer lane copies its piece of the row in 16-byte
+// cp.async copies and arrives on the row's barrier once they land (cp.async.mbarrier.arrive.noinc), so the barrier
+// counts the producer lanes; the consumers read the same staged row, the same values in the same order.
+constexpr bool kScanTx = false;
+__device__ __forceinline__ void mbar_expect(uint64_t*, uint32_t) {}
+__device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+    uint64_t state;
+    asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(state) : "r"(su32(b)) : "memory");
+    (void) state;
+}
+__device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
+    uint32_t done = 0;
+    while (!done)
+        asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+                     : "=r"(done)
+                     : "r"(su32(b)), "r"(parity)
+                     : "memory");
+}
+__device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+    char* d = static_cast<char*>(dst);
+    const char* s = static_cast<const char*>(src);
+    for (uint32_t o = 0; o < bytes; o += 16)
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su32(d + o)), "l"(s + o) : "memory");
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(su32(b)) : "memory");
+}
+#endif
 
 template <int N>
 __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
@@ -621,8 +651,11 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
     if (threadIdx.x == 0) {
-        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps);
+        // with transaction counts one arrival (the expect) a row; without them one a producer lane (its copies')
+        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, kScanTx ? 1 : N + 3), mbar_init(empty + i, kScanBlkWarps);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {
