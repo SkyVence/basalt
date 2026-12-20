@@ -71,13 +71,59 @@ template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.as
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
 // B's type: E4M3, or E2M1 (a code in bits 5..2 of each byte, the rest zero).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+// Below the block-scaled tensor cores (sm_86 / sm_89): the codes are exact in FP16 (E4M3 and E2M1 both), so a 32-wide K
+// block is two m16n8k16 FP16 products on a zeroed FP32 tile, then scaled by the row's and the column's power-of-two block
+// scales (exact) into the accumulators.  A thread's A and B words hold K 4t..4t+3 and 16+4t..16+4t+3; the FP16 fragments
+// take them as their pairs (2t, 2t+1) and (2t+8, 2t+9) in both operands alike, a permutation of K that leaves each dot
+// as it is.  Only the order of the sums inside a block differs from the block-scaled MMA.
+__device__ __forceinline__ unsigned mx_f16x2(unsigned h, unsigned short mul) {
+    const __half2 f = __hmul2(*reinterpret_cast<const __half2*>(&h), __half2_raw{mul, mul});
+    return *reinterpret_cast<const unsigned*>(&f);
+}
+// two E4M3 codes (bits 0..7 and 16..23): sign, exponent and mantissa shifted into an f16, times 2^8
+__device__ __forceinline__ unsigned e4m3x2_h(unsigned r) {
+    return mx_f16x2(((r & 0x007f007fu) << 7) | ((r & 0x00800080u) << 8), 0x5c00u);
+}
+// two E2M1 codes (bits 5..2 of bytes 0 and 2): exponent and mantissa at f16 bits 11..9, times 2^14
+__device__ __forceinline__ unsigned e2m1x2_h(unsigned r) {
+    return mx_f16x2((((r >> 2) & 0x00070007u) << 9) | (((r >> 5) & 0x00010001u) << 15), 0x7400u);
+}
+template <bool F4> __device__ __forceinline__ unsigned lo2(unsigned w) {
+    const unsigned r = __byte_perm(w, 0u, 0x4140);
+    return F4 ? e2m1x2_h(r) : e4m3x2_h(r);
+}
+template <bool F4> __device__ __forceinline__ unsigned hi2(unsigned w) {
+    const unsigned r = __byte_perm(w, 0u, 0x4342);
+    return F4 ? e2m1x2_h(r) : e4m3x2_h(r);
+}
+__device__ __forceinline__ void mma_h(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                      unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float ue8m0(unsigned e) { return __uint_as_float(e ? e << 23 : 0x00400000u); }
+#endif
+
 template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    // sm_86 has no block-scaled FP8 MMA; the host refuses MXFP8 products there (require_mx8 below).
-    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
-    __trap();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    float t[4] = {0.f, 0.f, 0.f, 0.f};
+    mma_h(t, lo2<false>(a[0]), lo2<false>(a[1]), hi2<false>(a[0]), hi2<false>(a[1]), lo2<BF4>(b0), hi2<BF4>(b0));
+    mma_h(t, lo2<false>(a[2]), lo2<false>(a[3]), hi2<false>(a[2]), hi2<false>(a[3]), lo2<BF4>(b1), hi2<BF4>(b1));
+    // the scales as the block-scaled MMA takes them: a quad's lane 0 holds A row g's word, lane 1 row g + 8's; lane 4 n
+    // of the warp holds B column n's; byte KS is this K block's
+    const int lane = threadIdx.x & 31, q = lane & ~3, tig = lane & 3;
+    const unsigned sa0 = __shfl_sync(0xffffffffu, sfa, q), sa1 = __shfl_sync(0xffffffffu, sfa, q | 1);
+    const unsigned sb0 = __shfl_sync(0xffffffffu, sfb, 8 * tig), sb1 = __shfl_sync(0xffffffffu, sfb, 8 * tig + 4);
+    const float ra = ue8m0((sa0 >> (8 * KS)) & 0xffu), rb = ue8m0((sa1 >> (8 * KS)) & 0xffu);
+    const float ca = ue8m0((sb0 >> (8 * KS)) & 0xffu), cb = ue8m0((sb1 >> (8 * KS)) & 0xffu);
+    c[0] = fmaf(t[0], ra * ca, c[0]);
+    c[1] = fmaf(t[1], ra * cb, c[1]);
+    c[2] = fmaf(t[2], rb * ca, c[2]);
+    c[3] = fmaf(t[3], rb * cb, c[3]);
 #else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
@@ -671,21 +717,8 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     ck("write_table");
 }
 
-// The block-scaled MXFP8 tensor cores are Hopper and up; refuse the product on older GPUs rather than trap in a kernel.
-void require_mx8() {
-    int v = 0, dev = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev);
-    if (v >= 9) return;
-    basalt::log::error("basalt",
-                       "prefill mxfp8: the MXFP8 expert products need the block-scaled FP8 tensor cores (sm_90 or newer); "
-                       "this GPU is sm_%d0, and the sm_86 port carries the int8, Q8 and FP8-E4M3 row products only", v);
-    std::exit(1);
-}
-
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
-    require_mx8();
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
