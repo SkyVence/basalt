@@ -150,7 +150,8 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
         if (failed || Clock::now() - seg < kBesideWriteGap) return;
         const auto t0 = Clock::now();
         try {   // (the store takes an allocation failure for its own write's: one in a window ends the request)
-            failed = !prompt_decode_windows(seg, [&] { return read_window_ready(); }, [&] {
+            // the write path keeps its fixed half: --beside-decode-percent paces prompt chunks, not disk writes
+            failed = !prompt_decode_windows(seg, 50, [&] { return read_window_ready(); }, [&] {
                 ++windows;
                 return next_batch_window();
             });

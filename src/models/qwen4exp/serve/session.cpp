@@ -3,6 +3,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "program/serve/prompt_window.hpp"
 #include "session.hpp"
 #include <utility>
 #include <vector>
@@ -796,8 +797,16 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 // chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
     if (e_.o.batch <= 1) return 0;
-    if (!e_.peer.valid()) return kBetweenRows;
-    return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
+    const int given = e_.o.beside_chunk_tokens;
+    if (!e_.peer.valid()) return e_.o.beside_chunk_given ? given : kBetweenRows;
+    return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready
+               ? (e_.o.beside_chunk_given ? given : kBetweenRowsPeer) : 0;
+}
+
+int64_t Session::prefill_between_min_rows() const {
+    const int w = prefill_window_rows();
+    const int chunk = w > 0 ? w : (e_.o.beside_chunk_given ? e_.o.beside_chunk_tokens : kBetweenRows);
+    return basalt::program::serve::prompt_between_min_rows(chunk);
 }
 
 int Session::prefill_alone_rows() const {

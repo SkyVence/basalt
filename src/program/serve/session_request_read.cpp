@@ -341,7 +341,8 @@ Flow SessionRequest::read_to(int64_t to) {
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
-                    if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
+                    if (!prompt_decode_windows(start, runtime_.o.beside_decode_percent,
+                                               [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     mark_first_phase(FirstTokenTiming::Slots);

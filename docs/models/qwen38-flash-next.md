@@ -62,7 +62,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   experts that stream (`--prefill-cpu-share`).
 - A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
 - With `gpu-mode peer`, a long prompt is read as a pipeline over the cards ([GPUs](../configuration/gpus.md#peer-mode)).
-- Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).
+- Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots). With several slots, a prompt
+  reads in chunks of `--beside-chunk-tokens` (default 8192, 4096 with a peer card) and the slots get
+  `--beside-decode-percent` of the chunk's time between them (default 50).
 
 ## Drafting
 

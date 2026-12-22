@@ -63,21 +63,40 @@ void prompt_windows() {
     check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
 
     using basalt::program::serve::prompt_decode_windows;
+    using basalt::program::serve::prompt_between_min_rows;
     using namespace std::chrono_literals;
     int windows = 0;
     const auto next = [&] { ++windows; TestClock::time += 2ms; return true; };
     const auto ready = [] { return true; };
     auto start = TestClock::now();
     TestClock::time += 12ms;
-    check(prompt_decode_windows(start, ready, next) && windows == 3, "a twelve-ms chunk gives three two-ms windows");
-    start = TestClock::now();
-    check(prompt_decode_windows(start, ready, next) && windows == 4, "a short chunk still gives a ready slot one window");
-    check(prompt_decode_windows(start, [] { return false; }, next) && windows == 4, "no ready slot takes no window");
+    check(prompt_decode_windows(start, 50, ready, next) && windows == 3,
+          "the default share gives a twelve-ms chunk three two-ms windows");
     start = TestClock::now();
     TestClock::time += 12ms;
-    check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
+    windows = 0;
+    check(prompt_decode_windows(start, 100, ready, next) && windows == 6, "100 percent gives six two-ms windows");
+    start = TestClock::now();
+    TestClock::time += 12ms;
+    windows = 0;
+    check(prompt_decode_windows(start, 200, ready, next) && windows == 12, "200 percent gives twelve two-ms windows");
+    start = TestClock::now();
+    TestClock::time += 12ms;
+    windows = 0;
+    check(prompt_decode_windows(start, 0, ready, next) && windows == 1, "0 percent still gives a ready slot one window");
+    windows = 0;
+    check(prompt_decode_windows(start, 50, [] { return false; }, next) && windows == 0, "no ready slot takes no window");
+    start = TestClock::now();
+    windows = 0;
+    check(prompt_decode_windows(start, 50, ready, next) && windows == 1, "a short chunk still gives a ready slot one window");
+    start = TestClock::now();
+    TestClock::time += 12ms;
+    windows = 0;
+    check(prompt_decode_windows(start, 50, [&] { return windows < 2; }, next) && windows == 2,
           "a slot that stopped during the first window takes no more");
-    check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
+    check(!prompt_decode_windows(start, 50, ready, [] { return false; }), "a failed batch window ends the read");
+    check(prompt_between_min_rows(2048) == 4096 && prompt_between_min_rows(4096) == 8192 &&
+          prompt_between_min_rows(16384) == 32768, "the short-read rule is two chunks");
 
     using basalt::program::serve::plan_prompt_grid;
     using basalt::program::serve::PromptGridSlice;
@@ -146,6 +165,23 @@ void prompt_windows() {
         const PromptGridSlice bs = plan_prompt_grid(0, 25000, true, true, 4096, 4096, 64);
         check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,
               "beside-capable model stays on window_rows with beside=true");
+    }
+    {
+        // Between-chunks reads cut on the configured chunk; a read under two chunks stays one part.
+        for (const int grid : {2048, 4096, 16384}) {
+            const int64_t read = 4 * (int64_t) grid + 100;
+            const PromptGridSlice c0 = plan_prompt_grid(0, read, true, true, grid, 65536, kInf);
+            const PromptGridSlice c1 = plan_prompt_grid(grid, read, true, true, grid, 65536, kInf);
+            const PromptGridSlice c2 = plan_prompt_grid(2 * grid, read, true, true, grid, 65536, kInf);
+            const PromptGridSlice tail = plan_prompt_grid(4 * grid, read, true, true, grid, 65536, kInf);
+            const int64_t least = prompt_between_min_rows(grid);
+            const PromptGridSlice short_read = plan_prompt_grid(0, least - 1, true, true, grid, 65536, kInf, true);
+            const PromptGridSlice full_read = plan_prompt_grid(0, least, true, true, grid, 65536, kInf, false);
+            check(c0.grid == grid && c0.end == grid && c0.between && c1.end == 2 * grid && c2.end == 3 * grid &&
+                      tail.end == read && tail.grid == grid && !short_read.between && short_read.grid == 0 &&
+                      short_read.end == least - 1 && full_read.grid == grid && full_read.end == grid,
+                  "the chunk cuts the grid and sets the short-read rule");
+        }
     }
 }
 

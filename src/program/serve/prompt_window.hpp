@@ -86,11 +86,15 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
     return false;
 }
 
-/// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
+/// The fewest rows of a read beside running slots that goes in chunks between their rounds: two chunks.
+inline int64_t prompt_between_min_rows(int chunk_rows) { return 2 * (int64_t) chunk_rows; }
+
+/// Between two prompt chunks, run at least one ready window. Start another while less than `decode_percent` of the
+/// chunk time has elapsed; 0 gives one window.
 template <class Clock, class Ready, class Next>
-bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
+bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, int decode_percent, Ready ready, Next next) {
     const auto start = Clock::now();
-    const auto budget = (start - chunk_start) / 2;
+    const auto budget = (start - chunk_start) * decode_percent / 100;
     do {
         if (!ready()) break;
         if (!next()) return false;

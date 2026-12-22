@@ -91,7 +91,10 @@ A prompt of up to 16,384 tokens is read at once, and the slots wait a few second
 while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
 When the card has free memory for the read's buffers, the read keeps them outside the expert cache, which leaves the
 decoding slots' experts where they are, so it does not change their replies. On a card without that room the read
-borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties.
+borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties. Qwen4 reads a long prompt
+in chunks between the slots' windows: `--beside-chunk-tokens` sets the chunk (default 8192, 4096 with a peer card; a
+multiple of 256 from 2048 to 65536, at least 4096 with a peer card) and `--beside-decode-percent` sets the share of
+the chunk's time the slots get between chunks (default 50; `0` gives each ready slot one window).
 
 ## The console log
 
