@@ -980,6 +980,204 @@ class SessionAffinity(PickSlot):
         self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 1)
 
 
+class PoolMatches(list):
+    """The per-slot matches PMATCH returns, with the optional trailing conversation-cache count."""
+
+    def __init__(self, values, cache=None):
+        super().__init__(values)
+        self.cache = cache
+
+
+class UnreadMatch(unittest.TestCase):
+    """A request's unread count uses what PMATCH and RESUME say the engine really holds."""
+
+    def engine(self, session_ends=None, batch=2):
+        import queue
+        from serve.engine.slots import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.admission = AdmissionQueue()
+        e.slot_ends = 0
+        e.batch = batch
+        e.max_context = 500000
+        e.info = {"continuous": 1}
+        e.gen = 1
+        e.slot_busy = [False] * batch
+        e.slot_held = [0] * batch
+        e.slot_epoch = [0] * batch
+        e.slot_used = [0.0] * batch
+        e.slot_order = list(range(batch))
+        e.slot_owner = {}
+        e.slot_thread = [None] * batch
+        e.slot_q = [queue.Queue() for _ in range(batch)]
+        e.slot_live = [None] * batch
+        e.slot_cancelled = [False] * batch
+        e.waiting = 0
+        e.admitting = 0
+        e.wait_lens = []
+        e.wait_seq = 0
+        e.ctl_epoch = 0
+        e.session_ends = dict(session_ends or {})
+        e._yielded = None
+        e._ctl_result = None
+        e._ctl_erred = False
+        e.progress = None
+        e._reset_read()
+        e.sent = []
+        e._send = e.sent.append
+        e.alive = lambda: True
+        e.eos_ids = lambda: set()
+        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        return e
+
+    def run_read(self, e, prompt_len, wait_len=None, resume=None):
+        """Finish one batch admission of `prompt_len` tokens, adding a waiting request while it reads."""
+        def take_control(cancel, plen, after_epoch=None):
+            e.ctl.acquire()
+            if False:
+                yield None
+            return True
+
+        def control(cancel, on_token, idle=None, **kw):
+            if resume is not None:
+                e._note_resume(resume)
+            if wait_len is not None:
+                with e.slot_cv:
+                    e.wait_lens.append([wait_len, 0])
+            try:
+                if idle is not None:
+                    idle()
+            finally:
+                with e.slot_cv:
+                    if wait_len is not None:
+                        e.wait_lens[:] = [x for x in e.wait_lens if x[0] != wait_len]
+            e._ctl_result = ("badm", False, False)
+            if False:
+                yield None
+
+        e._take_control = take_control
+        e._control = control
+        cancel = threading.Event()
+        for _ in e._generate_batched([1] * prompt_len, {"handle": 1, "gen": 1}, prompt_len, 4, {}, cancel,
+                                     None, "s", None):
+            pass
+        return list(e.sent)
+
+    def test_pmatch_reads_and_omits_the_conversation_cache_field(self):
+        e = self.engine()
+        e.batch = 2
+        e.slot_busy = [False, True]
+        e.slot_held = [0, 0]
+        e._send = lambda line: None
+        e._drain_control = lambda until, born=None: "PMATCH 7 1216:1400 0:999 cache=900"
+        meet, turns = e._meet(7, born=1)
+        self.assertEqual(meet, [1216, 0])
+        self.assertEqual(meet.cache, 900)
+        self.assertEqual(turns, set())
+        self.assertEqual(e.slot_held, [1400, 0])       # the busy slot is not updated
+        e._drain_control = lambda until, born=None: "PMATCH 8 10:20:turn 5:6"
+        meet, turns = e._meet(8, born=1)
+        self.assertEqual(meet, [10, 5])
+        self.assertEqual(turns, {0})
+        self.assertIsNone(meet.cache)
+
+    def test_an_evicted_session_gives_way_while_it_reads(self):
+        e = self.engine({"s": 100000})
+        e._meet = lambda handle, born: (PoolMatches([0, 0], cache=0), set())
+        sent = self.run_read(e, 100400, wait_len=1000)
+        self.assertTrue(any(x.startswith("BYIELD ") for x in sent), sent)
+
+    def test_an_edited_history_counts_only_the_part_pmatch_covers(self):
+        e = self.engine({"s": 100000})
+        e._meet = lambda handle, born: (PoolMatches([0, 0], cache=30000), set())
+        sent = self.run_read(e, 100400, wait_len=1000)
+        self.assertTrue(any(x.startswith("BYIELD ") for x in sent), sent)
+
+    def test_an_engine_without_the_cache_field_keeps_the_guess_unless_a_slot_covers_more(self):
+        e = self.engine({"s": 100000})
+        e._meet = lambda handle, born: (PoolMatches([0, 0], cache=None), set())
+        sent = self.run_read(e, 100400, wait_len=1000)
+        self.assertFalse(any(x.startswith("BYIELD ") for x in sent), sent)
+        e = self.engine({})
+        e._meet = lambda handle, born: (PoolMatches([70000, 0], cache=None), set())
+        sent = self.run_read(e, 100400, wait_len=20000)
+        self.assertFalse(any(x.startswith("BYIELD ") for x in sent), sent)
+
+    def test_resume_used_count_sets_the_yield_decision(self):
+        e = self.engine({})
+        e._meet = lambda handle, born: (PoolMatches([0, 0], cache=0), set())
+        sent = self.run_read(e, 100400, wait_len=1000, resume="RESUME 100000 100400 4")
+        self.assertFalse(any(x.startswith("BYIELD ") for x in sent), sent)
+
+    def test_a_resume_from_an_earlier_run_is_not_used_for_a_later_one(self):
+        e = self.engine({})
+        e._meet = lambda handle, born: (PoolMatches([0, 0], cache=0), set())
+        sent = self.run_read(e, 100400, wait_len=1000, resume="RESUME 100000 100400 4")
+        self.assertFalse(any(x.startswith("BYIELD ") for x in sent), sent)
+        sent = self.run_read(e, 100400, wait_len=1000)
+        self.assertTrue(any(x.startswith("BYIELD ") for x in sent), sent)
+
+    def test_an_evicted_session_does_not_pass_a_shorter_waiting_request(self):
+        e = self.engine({"s": 100000})
+        in_meet = threading.Event()
+
+        def meet(handle, born):
+            in_meet.set()
+            deadline = time.monotonic() + 10
+            with e.slot_cv:
+                while not e.wait_lens:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self.fail("the shorter request did not wait for the control lines")
+                    e.slot_cv.wait(min(left, 0.01))
+            return PoolMatches([0, 0], cache=0), set()
+
+        e._meet = meet
+        order = []
+
+        def control(cancel, on_token, idle=None, **kw):
+            order.append("long-read")
+            e._ctl_result = ("badm", False, False)
+            if False:
+                yield None
+
+        e._control = control
+
+        def run_long():
+            for _ in e._generate_batched([1] * 100400, {"handle": 1, "gen": 1}, 100400, 4, {},
+                                         threading.Event(), None, "s", None):
+                pass
+
+        def run_short():
+            for _ in e._take_control(threading.Event(), 300):
+                pass
+            order.append("short")
+            e._release_control()
+
+        e.ctl.acquire()
+        long_thread = threading.Thread(target=run_long)
+        long_thread.start()
+        deadline = time.monotonic() + 10
+        with e.slot_cv:
+            while not e.wait_lens:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.fail("the long request did not wait for the control lines")
+                e.slot_cv.wait(min(left, 0.01))
+        e.ctl.release()
+        self.assertTrue(in_meet.wait(10))
+        short_thread = threading.Thread(target=run_short)
+        short_thread.start()
+        long_thread.join(10)
+        short_thread.join(10)
+        self.assertFalse(long_thread.is_alive())
+        self.assertFalse(short_thread.is_alive())
+        self.assertEqual(order, ["short", "long-read"])
+        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+
+
 class ControlAgeing(unittest.TestCase):
     """A waiting read is passed for at most its own length in tokens, then takes its turn."""
 
@@ -1025,7 +1223,7 @@ class ControlAgeing(unittest.TestCase):
                     left = deadline - time.monotonic()
                     if left <= 0:
                         self.fail(f"timed out waiting for {n} waiters: {e.wait_lens}")
-                    e.slot_cv.wait(left)
+                    e.slot_cv.wait(min(left, 0.01))
 
         try:
             e.ctl.acquire()
@@ -1103,7 +1301,7 @@ class ControlAgeing(unittest.TestCase):
                     left = deadline - time.monotonic()
                     if left <= 0:
                         self.fail(f"timed out waiting for {n} waiters: {e.wait_lens}")
-                    e.slot_cv.wait(left)
+                    e.slot_cv.wait(min(left, 0.01))
 
         try:
             e.ctl.acquire()

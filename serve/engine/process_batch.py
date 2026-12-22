@@ -57,17 +57,24 @@ class EngineBatch:
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
         handle = held["handle"]
+        matched = False               # PMATCH has answered: unread uses the matches instead of the session guess
+        match_cache: int | None = None
+        recounted = False             # the real count already sent the request back to the queue once
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
-            nonlocal handle, meet, epoch, turns
+            nonlocal handle, meet, epoch, turns, matched, match_cache
             if held["gen"] != self.gen:             # the engine restarted while this request waited: hold it again
                 handle, _ = self._hold_prompt(ids, embeddings)
                 held.update(handle=handle, gen=self.gen)
                 meet, epoch, turns = [], [], set()
+                matched, match_cache = False, None
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
                 meet, turns = self._meet(handle, self.gen)
                 epoch = snap
+                cache = getattr(meet, "cache", None)
+                match_cache = cache if isinstance(cache, int) else None
+                matched = True
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
             return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
@@ -78,8 +85,18 @@ class EngineBatch:
         def size() -> int:
             return n + len(extra)
 
-        def unread() -> int:        # ... of which the engine has yet to read about so many
-            return self._unread(session, size())
+        guess_held = n - self._unread(session, n)
+
+        def unread(reading: bool = False) -> int:   # ... of which the engine has yet to read so many
+            if not matched:
+                return max(0, size() - guess_held)
+            if reading:
+                reused = self.prompt_progress().get("cache")
+                if reused is not None:
+                    return max(0, size() - int(reused))
+            held = max(meets(), default=0)
+            held = max(held, match_cache) if match_cache is not None else max(held, guess_held)
+            return max(0, size() - held)
 
         def ref() -> str:           # where a GEN line has its ids
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
@@ -87,8 +104,31 @@ class EngineBatch:
         def meets() -> list[int]:   # what each slot still covers of the prompt: nothing once the slot changed
             return [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
 
+        def requeue_if_passed(used: int, gave_way: bool):
+            """After PMATCH, give the control lines back when the real count means a waiting request should have gone
+            first; waits again with the real count (once per request)."""
+            nonlocal recounted, holding, born
+            real = unread()
+            if recounted or not matched or real <= used or not self._should_have_waited(real, gave_way):
+                return True
+            recounted = True
+            self._release_control()
+            holding = False
+            ok = yield from self._take_control(cancel, unread(),
+                                               after_epoch=self.ctl_epoch if gave_way else None)
+            if not ok:
+                return False
+            holding, born = True, self.gen
+            attach()
+            return True
+
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
+
+        def hold_admitted(slot: int) -> None:   # admission overwrites the slot; the match it was picked for stays valid
+            self._hold(slot, 0)
+            if epoch:
+                epoch[slot] = self.slot_epoch[slot]
 
         def sync_resume(base_out: int) -> None:
             nonlocal cap_limit, eff_prompt, eff_cap_seen, resume_synced
@@ -112,7 +152,8 @@ class EngineBatch:
                     self.last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
                     self.last["effective_prompt"] = eff_prompt
-        ok = yield from self._take_control(cancel, unread())
+        asked_plen = unread()
+        ok = yield from self._take_control(cancel, asked_plen)
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -128,13 +169,18 @@ class EngineBatch:
         self.net_read = None           # ... and the time and tokens of the runs that report a net read
         try:
             attach()
+            if not (yield from requeue_if_passed(asked_plen, False)):
+                return
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, unread())
+                    asked_plen = unread()
+                    ok = yield from self._take_control(cancel, asked_plen)
                     if not ok:
                         return
                     holding, born = True, self.gen
                     attach()
+                    if not (yield from requeue_if_passed(asked_plen, False)):
+                        return
                 solo_slot = None
                 with self.slot_cv:
                     # With slot 0 as the solo session, a solo run on another slot's state is only possible when the
@@ -169,7 +215,7 @@ class EngineBatch:
                         stamps.setdefault("admitted", time.time())
                     run0, run_size, yield_sent = len(out), size(), False
                     if solo_slot is not None:
-                        self._hold(solo_slot, 0)                # the run overwrites what the slot held
+                        hold_admitted(solo_slot)                # the run overwrites what the slot held
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -186,7 +232,7 @@ class EngineBatch:
                             yield t
                         if x is None:                       # heartbeat
                             if (not yield_sent and not out and can_yield() and
-                                    (cost := self._shorter_waiting(unread(), 2 if solo_slot is None else 1, yield_spent))):
+                                    (cost := self._shorter_waiting(unread(True), 2 if solo_slot is None else 1, yield_spent))):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
@@ -278,18 +324,24 @@ class EngineBatch:
                                         return
                             if refresh:
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, unread())
+                                    asked_plen = unread()
+                                    ok = yield from self._take_control(cancel, asked_plen)
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
+                                if not (yield from requeue_if_passed(asked_plen, False)):
+                                    return
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, unread())
+                            asked_plen = unread()
+                            ok = yield from self._take_control(cancel, asked_plen)
                             if not ok:
                                 return
                             holding, born = True, self.gen
                             attach(match=slot_gen != born)
+                            if not (yield from requeue_if_passed(asked_plen, False)):
+                                return
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
                                 slot, slot_gen = None, None
                                 self._yielded = None
@@ -303,11 +355,14 @@ class EngineBatch:
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, unread(), after_epoch=ctl_epoch)
+                            asked_plen = unread()
+                            ok = yield from self._take_control(cancel, asked_plen, after_epoch=ctl_epoch)
                             if not ok:
                                 return
                             holding, born = True, self.gen
                             attach(match=slot_gen != born)
+                            if not (yield from requeue_if_passed(asked_plen, True)):
+                                return
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
                                 slot, slot_gen = None, None
                                 continue
@@ -335,7 +390,7 @@ class EngineBatch:
                         stamped = stamps is not None and "admitted" not in stamps
                         if stamped:
                             stamps["admitted"] = time.time()
-                        self._hold(slot, 0)                     # admission overwrites the slot
+                        hold_admitted(slot)                     # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                         self._ctl_erred = False
@@ -344,7 +399,7 @@ class EngineBatch:
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked, yield_cost
                             if (not asked and can_yield() and
-                                    (cost := self._shorter_waiting(unread(), spent=yield_spent))):
+                                    (cost := self._shorter_waiting(unread(True), spent=yield_spent))):
                                 self._send(f"BYIELD {slot}")
                                 asked, yield_cost = True, cost
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):

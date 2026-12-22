@@ -15,6 +15,11 @@ from serve.engine.process_lines import request_err
 SHARED_HEAD_MIN = 1024
 
 
+class _Meet(list):
+    """Per-slot PMATCH matches, with `cache`: the tokens of the prompt the conversation cache holds (None when absent)."""
+    cache: int | None = None
+
+
 class EngineSlots:
     """ProcessEngine's slot bookkeeping around a batched run."""
 
@@ -318,6 +323,13 @@ class EngineSlots:
         cost = shortest + self.YIELD_TOKENS
         return cost if shortest * 2 <= plen and self._within_budget(plen, spent, cost) else 0
 
+    def _should_have_waited(self, plen: int, gave_way: bool = False) -> bool:
+        """Whether a request of `plen` tokens should wait behind a waiter now: a waiting request at most half its
+        length goes first, and a read that gave way is not passed by a longer one."""
+        with self.slot_cv:
+            return any(e[0] * 2 <= plen or (not gave_way and e[1] and e[0] < plen * 2)
+                       for e in self.wait_lens)
+
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
         self.slot_held[slot] = max(0, int(count))
@@ -374,18 +386,20 @@ class EngineSlots:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
 
     def _meet(self, handle: int, born: int) -> tuple[list[int], set[int]]:
-        """The tokens each slot covers and the slots whose latest turn this prompt keeps. The caller holds the
-        control lines. The engine's counts of what each idle slot holds also correct ours."""
+        """The tokens each slot covers and the slots whose latest turn this prompt keeps, with the conversation cache's
+        count on the list when the engine reports it. The caller holds the control lines. The engine's counts of what
+        each idle slot holds also correct ours."""
         self._send(f"PMATCH {handle}")
         line = self._drain_control("PMATCH", born=born)
         if line is None:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
         if line.startswith("ERR"):
             raise request_err(line[4:].strip())
-        meet = [0] * self.batch
+        meet = _Meet([0] * self.batch)
         turns = set()
+        fields = line.split()
         try:
-            for b, w in enumerate(line.split()[2:self.batch + 2]):
+            for b, w in enumerate(fields[2:self.batch + 2]):
                 if w.endswith(":turn"):
                     turns.add(b)
                     w = w.removesuffix(":turn")
@@ -393,6 +407,9 @@ class EngineSlots:
                 meet[b] = match
                 if not self.slot_busy[b]:
                     self.slot_held[b] = held
+            for w in fields[self.batch + 2:]:
+                if w.startswith("cache="):
+                    meet.cache = int(w[len("cache="):])
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
         return meet, turns
