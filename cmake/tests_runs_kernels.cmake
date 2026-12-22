@@ -439,6 +439,12 @@ target_include_directories(dm_table_put_parity PRIVATE ${_gpu_include_directorie
 target_link_libraries(dm_table_put_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dm_table_put_parity COMMAND dm_table_put_parity)
 set_tests_properties(dm_table_put_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the bus copies of a window's missed experts, of one size and of their own sizes, against a CPU copy (GPU, synthetic, no model)
+add_executable(fetch_blobs_parity tests/models/qwen4exp/kernels/fetch_blobs_parity.cpp)
+target_include_directories(fetch_blobs_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(fetch_blobs_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME fetch_blobs_parity COMMAND fetch_blobs_parity)
+set_tests_properties(fetch_blobs_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the residency-biased router against native_router (lambda 0, bitwise) and a double-precision CPU rule (GPU, synthetic,
 # no model; --bench times it beside the native router)
 add_executable(route_prior_parity tests/models/qwen4exp/kernels/route_prior_parity.cpp)
