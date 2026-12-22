@@ -208,6 +208,9 @@ public:
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
+    /// One card: asked at a chunk's end while another follows, with the run's tokens read so far. True ends the run
+    /// there as if the prompt stopped at that chunk: `run` returns true, and a later run goes on from the same state.
+    std::function<bool(int64_t done)> give_way;
     /// Layer split, a first stage with `set_keep_last`: checked at each chunk's end (the position reached) before the
     /// chunk is handed on; true keeps that chunk as the last one and ends the run there.
     std::function<bool(int64_t done)> keep_here;
@@ -259,6 +262,7 @@ private:
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
+    bool gave_way_ = false;             ///< the run ended early at `give_way`'s word
 
     std::string next_err_;
     std::future<bool> next_run_;

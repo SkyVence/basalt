@@ -159,6 +159,11 @@ void prompt_yield() {
           "a read finds its own yield behind pending commands without consuming them");
     check(!prompt_yield_queue(commands, 1), "one yield request parks a read once");
 
+    using basalt::program::serve::prompt_yield_waits;
+    commands = {"PMATCH 9", "BYIELD 1"};
+    check(prompt_yield_waits(commands, 1) && !prompt_yield_waits(commands, 11) && commands.size() == 2,
+          "an admission's read sees its own yield and leaves the line to yield_admission");
+
     using basalt::program::serve::admission_can_yield;
     using basalt::program::serve::admission_gridded;
     check(admission_gridded(false, 0, 4, true, 1), "a lone batch admission in slot 0 reads on the canonical grid");

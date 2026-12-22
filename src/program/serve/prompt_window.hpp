@@ -23,6 +23,12 @@ inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {
     return false;
 }
 
+/// Whether the server asked `slot`'s read to give way; the line stays for the one that answers it.
+inline bool prompt_yield_waits(const std::deque<std::string>& lines, int slot) {
+    const std::string want = "BYIELD " + std::to_string(slot);
+    return std::find(lines.begin(), lines.end(), want) != lines.end();
+}
+
 /// Admission can defer a short prompt's tail. Newly admitted slots get a bounded turn before a parked read resumes.
 template <class Slots, class Halted, class Ready, class Next>
 bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {

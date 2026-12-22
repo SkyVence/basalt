@@ -659,7 +659,7 @@ class ParallelService(ParallelCase):
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_long_read_gives_way_a_bounded_number_of_times(self):
-        """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
+        """Short requests keep arriving: the read (3,500 tokens) gives way once, then runs to the end."""
         self.start(3, nopp=True)
         long_q = "long " * 700
         out, errors = {}, []
@@ -683,9 +683,35 @@ class ParallelService(ParallelCase):
         self.assertEqual(out[long_q], "ok, done.")
         self.assertEqual([out[f"short {i}"] for i in range(8)], ["ok, done."] * 8)
         yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
-        self.assertGreaterEqual(len(yields), 1)
-        self.assertLessEqual(len(yields), ProcessEngine.YIELDS_MAX, yields)
+        self.assertEqual(len(yields), 1, yields)
         self.assertFalse(any(self.engine.slot_busy))
+
+    def test_giving_way_costs_a_read_its_own_length_at_most(self):
+        self.start(2)
+        e = self.engine
+        cost = 1000 + e.YIELD_TOKENS
+        e.wait_lens.append([1000, 0])
+        try:
+            self.assertEqual(e._shorter_waiting(3000), cost, "the first time is free")
+            self.assertEqual(e._shorter_waiting(3000, spent=cost), 0)
+            self.assertEqual(e._shorter_waiting(3 * cost, spent=2 * cost), cost)
+            self.assertEqual(e._shorter_waiting(3 * cost, spent=3 * cost), 0)
+            self.assertEqual(e._shorter_waiting(1500), 0, "more than half the length")
+        finally:
+            e.wait_lens.clear()
+
+    def test_a_long_conversation_waits_as_its_new_part_only(self):
+        """What the engine holds of a conversation does not count: its next turn is as short as what it adds."""
+        self.start(2)
+        e = self.engine
+        e._note_session("talk", 100_000)
+        self.assertEqual(e._unread("talk", 100_400), 400)
+        self.assertEqual(e._unread("talk", 60_000), 60_000)     # shorter than it was: another conversation
+        self.assertEqual(e._unread("other", 100_400), 100_400)
+        self.assertEqual(e._unread(None, 100_400), 100_400)
+        for i in range(e.SESSIONS_MAX):
+            e._note_session(f"s{i}", 10)
+        self.assertEqual((len(e.session_ends), e._unread("talk", 100_400)), (e.SESSIONS_MAX, 100_400))
 
     def test_a_read_that_gave_way_finishes_before_another_long_one_starts(self):
         """Two long prompts and short ones: each short one interrupts the read that runs, and the second long read

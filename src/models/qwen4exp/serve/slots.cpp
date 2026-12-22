@@ -757,9 +757,23 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     };
     const auto read_prompt = [&] {
         PromptRead rd(*this, &view, ids, last, b);
+        // beside decoding slots the rest is cut anew: a chunk bigger than the part would only borrow more of the cache
+        if (!r.between && !r.others) rd.resume_chunk(r.chunk_rows);
+        int64_t gave_way = 0;
+        if (r.yield != nullptr && r.yield->requested && stages.empty())
+            sp.give_way = [&](int64_t done) {
+                if (!r.yield->requested((int) done, (int) sp.chunk())) return false;
+                gave_way = done;
+                return true;
+            };
         loan_part_complete_ = false;
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
         loan_part_complete_ = ok;
+        sp.give_way = nullptr;
+        if (ok && gave_way > 0) {
+            r.yield->tokens = (int) gave_way;
+            r.yield->chunk_rows = (int) sp.chunk();
+        }
         // the read advanced the PLE hash's token window on the view: it is the slot's
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];

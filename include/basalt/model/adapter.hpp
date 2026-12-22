@@ -177,7 +177,7 @@ struct PrefillRequest : PrefillCallbacks {
     int64_t rows_after = -1;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
-    PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
+    PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() or, for text, prefill_text_yieldable()
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
@@ -214,6 +214,8 @@ public:
     virtual int64_t prefill_between_min_rows() const { return 0; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
+    /// The same for a prompt without pictures alone, run solo or as a batch admission.
+    virtual bool prefill_text_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).

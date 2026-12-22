@@ -61,7 +61,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
-  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
+  request at most half its length. A read may give way several times, for its own length in tokens altogether. Longer
+  requests wait for a read that gave way to finish.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 
@@ -120,7 +121,7 @@ These are the limits a model states today, and why:
 | Hy4-flash | windows of 8 rows a slot up to 64 (`batch_rows`); reads alone (`reads_beside` false, `prefill_window_rows` 0) | a window of more rows than a session's own (8) runs on the card's wide buffers, its products in tiles of 8 columns (each row bitwise what it is alone) and its experts asked of the tier once for all its rows (`start_cpu_rows`, `fetch_rows`); the prompt path lends the expert tier and the CPU pool that the windows use |
 | Hy4-flash | a batch window's graphs keyed by a row bucket (multiples of 8) | its layers' graphs are the card's, shared by every slot; the rows past a window's own run the graphs' row-wise kernels and are never read |
 | Qwen3.8-Flash-Next | windows of 8 rows a slot up to 64 (`batch_rows`); a window of more than 12 rows plans its experts on the host | the device-planned MoE tail (`dec_moe`) holds 12 rows (`kDmCap` entries, one thread an entry); the kernels of 8 columns (`hc_fused`, `dense_tc`, the heads) run a wider window in tiles of 8, each row bitwise what it is alone |
-| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part, which on one card can end after any of its own chunks (`prefill_text_yieldable`) | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
 | Qwen4-35B-A3B | windows of 8 rows a slot up to 64, as Flash-Next | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B, `--kv` k8v4 or streamed fp16 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8, K8V5, NVFP4 (resident or streamed) or resident FP16 K/V; k8v4 and streamed FP16 have no such kernel, so their rounds are one window a slot, not one window for the round |
 | Qwen3.8-Flash-Next, `--kv-resident`, `--vram-elastic` or a context the elastic base covers | no pool: `--max-running N` slots, each holding its whole context (or its resident K/V budget) | the elastic KV maps cells from a shared pool; a resident budget is a fixed per-slot K/V window |
@@ -166,8 +167,16 @@ With no slot running, an admission reads in parts of `prefill_alone_rows`, and c
 A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and
 Qwen4-35B-A3B compute a chunk of fewer than 2048 rows on another expert path, with other rounding, so a short part would
 change the read's bits. They only advertise the alone grid on one card when the current residency table and verifier
-hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
-one-part behavior.
+hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read is one part.
+
+On one card, a text read of those two models can also give way inside a part (`prefill_text_yieldable`,
+`PrefillRequest::yield`): after each of its own chunks it asks whether the server sent a `BYIELD`, and ends there if so. The
+loan goes back as at a read's end, the slot keeps the part read and the chunk size, and the resumed read goes on with the
+same chunks if no slot decodes by then and the cache has not grown much since. Nothing changes for a read that is not asked.
+
+The server asks when a request with at most half the tokens to read waits. Each time counts as that request's tokens and
+`YIELD_TOKENS` more, and all of them together may come to the read's own length, so a read takes about twice its time at
+most. A conversation's next turn counts only the tokens past its last one (`_unread`).
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports

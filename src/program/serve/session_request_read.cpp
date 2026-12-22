@@ -117,7 +117,8 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
-    const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
+    const bool first_turn_resumed = at == read_from && resumed_partial &&
+                                    (rt_.session().prefill_yieldable() || rt_.session().prefill_text_yieldable());
     const bool first_turn_fresh =
         at == read_from && !resumed_partial &&
         prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
@@ -156,6 +157,17 @@ Flow SessionRequest::read_to(int64_t to) {
     const auto yield_requested = [&] {
         std::lock_guard<std::mutex> lock(runtime_.in_mu);
         return prompt_yield_queue(runtime_.in_lines, yield_slot);
+    };
+    // A text read gives way between its own chunks, whether it runs solo or as a batch admission.
+    const bool text_yields = blocks_.empty() && ppl == nullptr && runtime_.o.prompt_cache > 0 &&
+                             rt_.session().prefill_text_yieldable();
+    const bool solo_yields = can_yield || (text_yields && yield_slot >= 0 && !rt_.bs[(size_t) yield_slot].active);
+    const bool admission_yields = text_yields && yield_slot < 0 &&
+                                  admission_can_yield(runtime_.admit_slot, runtime_.bs.size(), false, runtime_.o.prompt_cache);
+    const auto text_yield_requested = [&] {
+        if (!admission_yields) return yield_requested();
+        std::lock_guard<std::mutex> lock(runtime_.in_mu);
+        return prompt_yield_waits(runtime_.in_lines, runtime_.admit_slot);   // yield_admission takes the line
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
         rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host; the copy below reads it
@@ -291,9 +303,9 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             basalt::model::PrefillYield give_way;
             pr.chunk_rows = (int) resumed_chunk;
-            if (can_yield) {
+            if (solo_yields || admission_yields) {
                 give_way.requested = [&](int read, int chunk_rows) {
-                    return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
+                    return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && text_yield_requested();
                 };
                 pr.yield = &give_way;
             }
@@ -313,7 +325,10 @@ Flow SessionRequest::read_to(int64_t to) {
             if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
-                return park_prompt(give_way.chunk_rows);
+                if (!admission_yields) return park_prompt(give_way.chunk_rows);
+                if (yield_admission(give_way.chunk_rows)) return Flow::quit;
+                resumed_chunk = give_way.chunk_rows;
+                continue;
             }
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
@@ -429,9 +444,10 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 }
 
 // A batch admission's read gives way to a shorter waiting request when the server asks (BYIELD <slot>): the slot keeps the
-// prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
-// same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
-bool SessionRequest::yield_admission() {
+// prompt read so far (cells and running state at `at`, a chunk boundary), marked partial, and the same request goes on from
+// there when it is admitted again (request_restore.cpp), reading the same chunks it would have. `chunk_rows`: the read's own
+// chunk, 0 on the canonical grid.
+bool SessionRequest::yield_admission(int64_t chunk_rows) {
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {
@@ -452,6 +468,7 @@ bool SessionRequest::yield_admission() {
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;
+    sb.partial_chunk = chunk_rows;
     sb.partial_prompt = ids32;
     sb.partial_imgs = runtime_.req_imgs;
     sb.checks = runtime_.checks;

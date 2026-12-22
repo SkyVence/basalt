@@ -78,6 +78,9 @@ class EngineBatch:
         def size() -> int:
             return n + len(extra)
 
+        def unread() -> int:        # ... of which the engine has yet to read about so many
+            return self._unread(session, size())
+
         def ref() -> str:           # where a GEN line has its ids
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
@@ -109,7 +112,7 @@ class EngineBatch:
                     self.last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
                     self.last["effective_prompt"] = eff_prompt
-        ok = yield from self._take_control(cancel, size())
+        ok = yield from self._take_control(cancel, unread())
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -118,7 +121,7 @@ class EngineBatch:
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
-        yields, solo_again = 0, 0
+        yield_spent, yield_cost, solo_again = 0, 0, 0   # what giving way cost this read so far, and the time under way
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
@@ -127,7 +130,7 @@ class EngineBatch:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, size())
+                    ok = yield from self._take_control(cancel, unread())
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -182,8 +185,8 @@ class EngineBatch:
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
+                            if (not yield_sent and not out and can_yield() and
+                                    (cost := self._shorter_waiting(unread(), 2 if solo_slot is None else 1, yield_spent))):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
@@ -195,7 +198,7 @@ class EngineBatch:
                                             reserved_gen = self.gen
                                 if reserved is not None:    # (a solo run in a slot parks its read in that slot)
                                     self._send(f"BYIELD {reserved}")
-                                    yield_sent = True
+                                    yield_sent, yield_cost = True, cost
                             yield None
                     phase = "none"                          # DONE was read
                     if self._yielded is None:
@@ -275,14 +278,14 @@ class EngineBatch:
                                         return
                             if refresh:
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, size())
+                                    ok = yield from self._take_control(cancel, unread())
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, size())
+                            ok = yield from self._take_control(cancel, unread())
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -295,12 +298,12 @@ class EngineBatch:
                             self._hold(slot, self._yielded[1])
                             note(slot)
                             self._yielded = None
-                            yields += 1
+                            yield_spent += yield_cost
                             self._release_control()
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch)
+                            ok = yield from self._take_control(cancel, unread(), after_epoch=ctl_epoch)
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -339,11 +342,11 @@ class EngineBatch:
                         asked = False
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
-                            nonlocal asked
-                            if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size())):
+                            nonlocal asked, yield_cost
+                            if (not asked and can_yield() and
+                                    (cost := self._shorter_waiting(unread(), spent=yield_spent))):
                                 self._send(f"BYIELD {slot}")
-                                asked = True
+                                asked, yield_cost = True, cost
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
                             if pending:
                                 sync_resume(admit0)
@@ -495,6 +498,8 @@ class EngineBatch:
                             break
                         return
         finally:
+            if out:                                     # the engine read the whole prompt
+                self._note_session(session, n)
             # consumer left early or errored: keep engine and server in step
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):

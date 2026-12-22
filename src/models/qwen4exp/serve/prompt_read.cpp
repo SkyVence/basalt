@@ -368,8 +368,10 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
                                                            rt_.o.prefill_auto_fit);
-    // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
-    const int64_t fixed_chunk = chunk > 0 ? chunk : (resumed_chunk > 0 && resumed_chunk <= cap) ? resumed_chunk : 0;
+    // a chunk the read must have: a split read's, or the one the read this continues had, if it fits and is about what the
+    // read would take now. One cut for a cache that idle conversations had shrunk is not kept once they left.
+    const bool resumes = resumed_chunk > 0 && resumed_chunk <= cap && want_full <= resumed_chunk + resumed_chunk / 4;
+    const int64_t fixed_chunk = chunk > 0 ? chunk : resumes ? resumed_chunk : 0;
     if (fixed_chunk > 0) {
         want_full = fixed_chunk;
         head_tok = chunk > 0 ? head : 0;

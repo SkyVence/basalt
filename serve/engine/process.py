@@ -281,7 +281,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.starting = self.loading = False
         self.waiting = 0                            # requests waiting for ctl
         self.admitting = 0
-        self.wait_lens: list[list[int]] = []        # their prompt lengths
+        self.wait_lens: list[list[int]] = []        # the tokens each has to read, and whether it gave way
+        self.session_ends: dict[str, int] = {}      # per session, the prompt length of its last request (_unread)
         self.ctl_epoch = 0                          # times ctl was taken
         self.ctl = threading.Lock()                 # one admission or solo request at a time
         self.admission = AdmissionQueue()           # requests waiting for a free slot

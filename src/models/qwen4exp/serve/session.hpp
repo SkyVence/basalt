@@ -29,6 +29,7 @@ public:
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
     int prefill_alone_min_rows() const override { return kAloneMinRows; }
+    bool prefill_text_yieldable() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
     int64_t prefill_between_min_rows() const override {
         const int w = prefill_window_rows();

@@ -178,11 +178,31 @@ class EngineSlots:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    # What giving way once costs a read besides the other prompt's tokens (lending the expert cache again, the other's
+    # answer), in tokens' worth of reading.
+    YIELD_TOKENS = 4096
+    SESSIONS_MAX = 4096   # conversations whose length is remembered
+
+    def _unread(self, session: str | None, size: int) -> int:
+        """About how many of a prompt's `size` tokens the engine has yet to read. Which of them it holds is known only
+        once the request has the control lines, so this goes by where the session's last request ended: a slot or the
+        conversation cache still holds that. A prompt shorter than that is another conversation, and counts whole."""
+        with self.slot_cv:
+            held = self.session_ends.get(session, 0) if session is not None else 0
+        return size - held if held < size else size
+
+    def _note_session(self, session: str | None, size: int) -> None:
+        if session is None:
+            return
+        with self.slot_cv:
+            self.session_ends.pop(session, None)        # last in the dict: the latest used
+            self.session_ends[session] = size
+            if len(self.session_ends) > self.SESSIONS_MAX:
+                del self.session_ends[next(iter(self.session_ends))]
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
-        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens to read
+        (_unread). `after_epoch`: this read gave way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
         entry = [plen, int(after_epoch is not None)]
 
         def shorter() -> bool:      # a much shorter request waits (slot_cv held)
@@ -251,12 +271,17 @@ class EngineSlots:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
-    def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
+    def _shorter_waiting(self, plen: int, free: int = 1, spent: int = 0) -> int:
         """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
-        will run in, and the one the read waits in if it holds none yet)."""
+        will run in, and the one the read waits in if it holds none yet). Returns what that costs the read, in tokens;
+        0: do not. `spent`: what the times before cost it. All of them together may cost it its own length again; the
+        first is always allowed."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+            if sum(1 for b in self.slot_busy if not b) < free or not self.wait_lens:
+                return 0
+            shortest = min(e[0] for e in self.wait_lens)
+        cost = shortest + self.YIELD_TOKENS
+        return cost if shortest * 2 <= plen and (spent == 0 or spent + cost <= plen) else 0
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""

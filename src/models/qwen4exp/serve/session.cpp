@@ -813,6 +813,13 @@ int Session::prefill_alone_rows() const {
     return kAloneRows;
 }
 
+// One card reads a text part chunk by chunk, each committed to the slot at its end, so the read can stop after any of
+// them, also while it borrows the expert cache: the loan goes back as at a read's end. The prompt split over a peer has
+// two chunks in flight.
+bool Session::prefill_text_yieldable() const {
+    return prefill_window_rows() > 0 && e_.stages.empty() && !e_.turns && !e_.peer.valid() && e_.xpeers.empty();
+}
+
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {

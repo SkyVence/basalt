@@ -16,6 +16,8 @@ public:
 
     /// Positions [a0, b0) read into the session (across the cards when the part is long enough and they are idle).
     bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
+    /// The chunk of the read this one goes on with after it gave way, so that both cut the prompt at the same places.
+    void resume_chunk(int64_t rows) { resumed_chunk = rows; }
     /// Return the prompt's loan and, with `release_own`, its own buffers (a read paused between chunks keeps them).
     bool finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own = true);
 
