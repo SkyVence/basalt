@@ -76,7 +76,11 @@ int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not
+    /// pinned by default (the OS places them, the committed behaviour); with BASALT_POOL_PIN=1 each is pinned to one of
+    /// the topology's physical cores and the batch-driving thread to the core `skip_first` reserved, with
+    /// BASALT_POOL_PIN_SKIP naming logical CPUs the workers must leave alone.  Each worker owns one `ExpertScratch`, so
+    /// nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
@@ -113,6 +117,12 @@ public:
     /// batch waits for finish.
     bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
+    /// Arm the next batch this thread publishes to store `value` into `flag` (a mapped, device-polled word) from the
+    /// worker whose completion makes the batch whole, instead of waiting for the host to return from the batch and
+    /// raise it.  Set immediately before the batch's driver call on the same thread; the store is a release: every
+    /// task's `done_` increment is acq_rel, so the last one sees all the rows and the flag carries them to the GPU.
+    /// `flag == nullptr` disarms.  Only the batch this thread publishes consumes the arm (a thread's arm is its own).
+    void arm_next_completion(volatile uint32_t* flag, uint32_t value) noexcept;
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
     /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
@@ -169,10 +179,17 @@ public:
     /// NOT only between requests: with most experts in VRAM many layers have no CPU work, so the workers also sleep
     /// mid-request - which the claim protocol above must survive.
     static constexpr std::chrono::milliseconds kSpinBeforeSleep{20};
+    /// ... but a batch refreshes a BURST: while one ran within this window the parked workers keep spinning (no sleep,
+    /// no futex, no C-state exit), because a decode's CPU batches are one window apart (~20 ms) and the sleep's wake
+    /// measured ~150 us on the next window's first layer.  After this long without a batch (a request boundary) they
+    /// sleep as before.  The window is BASALT_POOL_BURST_MS (0 = off, the committed behaviour); this is the value the
+    /// first experiment used.
+    static constexpr std::chrono::milliseconds kBurstSpin{100};
     /// A parked worker pauses, and yields its core once every this long until the next batch or the sleep: a thread
     /// the OS queued behind it (a worker taken off this core in the middle of its task when the threads outnumber the
     /// cores, or another program's) waits at most this long.  With nothing else runnable the yield returns at once.
     /// Between the yields the spin makes no system call: one per check would draw power the cores still working lack.
+    /// This is the committed (BASALT_POOL_BURST_MS=0) period; a burst uses 1 ms instead (see kBurstSpin).
     static constexpr std::chrono::microseconds kYieldEvery{50};
     /// A pool wait that sees no completion for this long is a bug; the engine stops with a message instead of
     /// spinning forever, and the server starts it again.
@@ -241,6 +258,8 @@ private:
     alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
+    /// steady_clock's epoch, ns: a batch ran before this, so the park stays hot (see kBurstSpin)
+    alignas(64) std::atomic<int64_t> burst_ns_{0};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
     // token path pays one uncontended load per publish and never takes the mutex while the workers spin.
     alignas(64) std::atomic<uint32_t> sleepers_{0};
@@ -292,15 +311,31 @@ private:
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     int fused_gu_gran_ = 1, fused_d_gran_ = 1;
+    // ---- the A/B toggles of pool.cpp's `pool_toggles()` (defaults are the committed 171823a behaviour).
+    bool even_split_ = false;                     ///< BASALT_POOL_SPLIT=1: even block split of the gate/up parts
+    bool direct_flag_ = false;                    ///< BASALT_POOL_DIRECT_FLAG=1: the last worker raises the window flag
+    int64_t burst_window_ns_ = 0;                 ///< BASALT_POOL_BURST_MS: 0 = no burst (old park + 50 us yield)
+    std::chrono::microseconds yield_every_{kYieldEvery};   ///< 1 ms with a burst, 50 us without
+    int host_cpu_ = -1;                           ///< BASALT_POOL_PIN: the logical CPU the pool's drivers are pinned to
+    std::vector<int> worker_cpu_;                 ///< BASALT_POOL_PIN: worker i's logical CPU (-1: not pinned)
+    /// BASALT_POOL_PIN=1: put the calling (batch-driving) thread on host_cpu_ (Linux only; a no-op elsewhere).
+    void pin_driver_thread();
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;
     /// Granularity-aligned variant for STQ/EXL3 (exact multiples of `gran`, single-block tail, zero empty tasks).
-    int part_row_gran(int part, int parts, int rows, int gran) const;
+    /// `even` drops the quarter-size tail and cuts the blocks into `parts` equal ranges instead: with fewer parts than
+    /// `fused_tail_` the tail rule left part 0 with nearly every block and the tail parts with one each, which is what
+    /// BASALT_POOL_SPLIT=1 measures against (see the env toggles in pool.cpp).
+    int part_row_gran(int part, int parts, int rows, int gran, bool even = false) const;
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
+    volatile uint32_t* done_flag_ = nullptr;   ///< armed by arm_next_completion, claimed under the gate
+    uint32_t done_value_ = 0;
+    void completed_one();                      ///< done_ += 1, and the batch's flag on the last one
+    void claim_completion_flag();              ///< take this thread's armed flag into the batch (under the gate)
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;

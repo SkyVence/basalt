@@ -97,6 +97,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
 bool Prefill::Run::Chunk::Experts::Group::walk() {
     if (cpu_maybe) cudaEventRecord(m.cpu_gev[0], m.cs);
     for (int i = 0; i < DQ; ++i) m.dq_of[i] = -1;   // the ring's contents are this layer's
+    fp_n = 0;
     if (!stream_all) {
         size_t staged = 0;
         // staged this far ahead, a slot is copied into again only after the group that read it
@@ -117,6 +118,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
+        if (!flush_fp16()) return false;
     } else {
         // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
         // pick only gives its slot back
@@ -143,7 +145,8 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 }
                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                 consumed = ++k;
-                if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
+                // its group was gathered; the fused path's held entries are given back by its flush
+                if ((!group_gather || gg_nslots == 0) && fp_n == 0) give_back(consumed);
             } else {
                 const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                 const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e])
@@ -156,6 +159,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         }
         release_to(m.g->n_expert);
     }
+    if (!flush_fp16()) return false;
     return true;
 }
 

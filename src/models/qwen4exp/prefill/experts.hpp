@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/kernels/exl3_fused_gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -252,6 +253,16 @@ struct Prefill::Run::Chunk::Experts::Group {
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;
     int fp4_n = 0;
+    // The fused PAIR1 path (src/kernels/cuda/exl3_fused_gemm.cu): up to kExl3FusedGroup experts' blobs are held (their
+    // ring slots too) and their gate, up and down products run in one grouped launch each, so the trellis decodes
+    // straight into the mma and no fp16 copy of the weights is made.  `fp_*` is emptied by flush_fp16.
+    static constexpr int kFpGroup = kernels::kExl3FusedGroup;
+    int fp_gt = -1, fp_dt = -1;            // the group's PAIR1 types
+    int fp_n = 0;
+    kernels::Exl3FusedExpert fp_ex[kFpGroup];
+    int fp_slot[kFpGroup] = {};
+    bool fp_fuse(size_t j, const uint8_t* blob_dev, int slot);
+    bool flush_fp16();
 };
 
 }  // namespace basalt::prefill

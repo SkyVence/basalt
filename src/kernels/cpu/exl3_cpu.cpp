@@ -26,6 +26,17 @@
 namespace basalt::kernels::cpu {
 namespace {
 
+// BASALT_STQ_AVX512_PREP=1 selects the AVX-512 STQ activation prep/finish; 0 (the committed default) keeps the
+// AVX2 ones, which an AVX-512 CPU ran before.  The bits are identical either way (the same butterflies and scaling
+// in the same order), so this is a pure speed switch.
+bool stq_avx512_prep_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_STQ_AVX512_PREP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 constexpr int kRowOf4[4] = {0, 1, 8, 9};
 
 struct Perm {
@@ -207,6 +218,10 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
 }
 
 void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    if (isa == Exl3Isa::avx512 && stq_avx512_prep_on()) {
+        exl3_detail::prep_stq_avx512(x, suh_f16, n, a);
+        return;
+    }
     if (isa != Exl3Isa::scalar) {
         exl3_detail::prep_stq_avx2(x, suh_f16, n, a);
         return;
@@ -229,6 +244,10 @@ void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Ac
 }
 
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) {
+    if (isa == Exl3Isa::avx512 && stq_avx512_prep_on()) {
+        exl3_detail::finish_avx512(v, svh_f16, r0, r1);
+        return;
+    }
     if (isa != Exl3Isa::scalar) {
         exl3_detail::finish_avx2(v, svh_f16, r0, r1);
         return;

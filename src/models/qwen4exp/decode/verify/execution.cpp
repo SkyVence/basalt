@@ -23,13 +23,59 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace basalt::core {
 using namespace verify_detail;
+
+// --wait-stats: the pool's own wall time (the driver's pool call, which is what the batch's CPU rows are made in),
+// accumulated per serving thread so the report can show how much of the wait is CPU work and how much is latency.
+namespace {
+thread_local double g_pool_wall_ms = 0;
+thread_local uint64_t g_pool_layers = 0;
+thread_local double g_pool_wall_seen = 0;
+thread_local double g_ple_gather_ms = 0;
+thread_local uint64_t g_ple_gathers = 0;
+thread_local double g_ple_gather_seen = 0;
+thread_local uint64_t g_ple_gathers_seen = 0;
+
+// Who drives a decode's GPU work: this same thread launches the window's graphs, polls the rings and runs the CPU
+// pool, and the MTP drafter's launch in the generate loop is on it too (see the coordinator report).  Print its name,
+// tid, CPU and affinity once per thread so PIN_SKIP can name the core to keep free.
+void log_serving_thread_once() {
+#if defined(__linux__)
+    static thread_local bool done = false;
+    if (done) return;
+    done = true;
+    char name[32] = {};
+    if (pthread_getname_np(pthread_self(), name, sizeof name) != 0 || name[0] == 0) std::snprintf(name, sizeof name, "unnamed");
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    std::string aff = "?";
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        aff.clear();
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &set)) {
+                if (!aff.empty()) aff += ',';
+                aff += std::to_string(c);
+            }
+    }
+    basalt::log::info("basalt verify", "serving thread \"%s\" tid %ld on cpu %d, affinity [%s]", name,
+                      (long) syscall(SYS_gettid), basalt::platform::current_cpu(), aff.c_str());
+#endif
+}
+}  // namespace
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace basalt::kernels;
@@ -264,6 +310,7 @@ bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
 
 int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     using namespace basalt::kernels;
+    log_serving_thread_once();
     if (ar_on()) return 1;   // the graph plans every layer on the device
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -318,13 +365,34 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (tail_on()) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
             sink_.ext_kind = R.kind;
-            if (pool != nullptr)
+            if (pool != nullptr) {
+                // Raising m_flag_ from the last worker early is safe for this layer's combine (the rows are done),
+                // but for the first layer of a stage the GPU also gates layer 1's PLE pre on the same word
+                // (record_layer: lb_ == 0 && dm) and the host's h_ple_ gather below still has to land.  Keep the old
+                // host raise for that one window when the gather runs late.
+                const bool early_safe = !(k == 0 && do_ple && !ple_early);
+                if (warm_pool_ != nullptr && early_safe)
+                    warm_pool_->arm_next_completion(flag, want);
+                const Clock::time_point p0 = Clock::now();
                 pool(user, dm_->h_x + (size_t) k * dm_->x_stride, R.ids, n, ss.k, h_ymiss_, l);
+                g_pool_wall_ms += ms_since(p0);
+                ++g_pool_layers;
+                if (warm_pool_ != nullptr) warm_pool_->arm_next_completion(nullptr, 0);
+            }
             sink_.ext_kind = nullptr;
-        } else if (pool != nullptr)
+        } else if (pool != nullptr) {
+            const bool early_safe = !(k == 0 && do_ple && !ple_early);
+            if (warm_pool_ != nullptr && early_safe)
+                warm_pool_->arm_next_completion(flag, want);
+            const Clock::time_point p0 = Clock::now();
             pool(user, h_x_, h_ids_, n, ss.k,
                  h_ymiss_, l);
+            g_pool_wall_ms += ms_since(p0);
+            ++g_pool_layers;
+            if (warm_pool_ != nullptr) warm_pool_->arm_next_completion(nullptr, 0);
+        }
         progress_tick();
+        ms_pool += ms_since(b);   // the pool call only: the flags and a first layer's PLE gather are not the pool
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
         if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
@@ -337,10 +405,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
-        // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).
-        // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
-        // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
-        // MtpDrafter::draft and Layer 0's attention + router + expert execution!
+        // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).  In the tail path the
+        // GPU's l == 1 PLE wait shares m_flag_ (record_layer), so this gather must finish before the flag below: the
+        // host-side NVMe reads are what the wait-stats' first layer (~600 us against ~100 us) mostly is.  Moving them
+        // off the critical path needs that wait on its own word (m_flag_ + 8) — a change in the GPU-side recorder.
         if (k == 0 && do_ple && !ple_early) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
@@ -350,7 +418,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             basalt::platform::store_fence();
-            ms_host += ms_since(tp);
+            const double ple_ms = ms_since(tp);
+            ms_host += ple_ms;
+            g_ple_gather_ms += ple_ms;
+            ++g_ple_gathers;
         }
         *flag = want;
         if (tail_on() && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
@@ -367,7 +438,6 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             warm_pool_->idle_start(&warm_job, &w);
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
         ++fl_.k;
     }
     if (tail_on() && dm_->warm != nullptr) warm_pool_->idle_stop();
@@ -446,6 +516,21 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         const double nw = (double) dm_->wstat_windows;
         basalt::log::raw("basalt verify: dm_wait over %lld windows (avg T %.2f):\n%s", (long long) dm_->wstat_windows,
                      dm_->wstat_t / nw, basalt::kernels::dec_moe_stats_text(w.data(), nw).c_str());
+        const double pool_ms = g_pool_wall_ms - g_pool_wall_seen;
+        const uint64_t pool_layers = g_pool_layers;
+        g_pool_wall_seen = g_pool_wall_ms;
+        g_pool_layers = 0;
+        if (pool_layers > 0)
+            basalt::log::raw("basalt verify: pool wall over %llu CPU layers: %.2f us/layer (%.2f ms/window)\n",
+                             (unsigned long long) pool_layers, 1e3 * pool_ms / (double) pool_layers,
+                             pool_ms / nw);
+        const double ple_ms = g_ple_gather_ms - g_ple_gather_seen;
+        const uint64_t ple_n = g_ple_gathers - g_ple_gathers_seen;
+        g_ple_gather_seen = g_ple_gather_ms;
+        g_ple_gathers_seen = g_ple_gathers;
+        if (ple_n > 0)
+            basalt::log::raw("basalt verify: first-layer PLE gather over %llu windows: %.1f us/window\n",
+                             (unsigned long long) ple_n, 1e3 * ple_ms / (double) ple_n);
         dm_->wstat_windows = 0;
         dm_->wstat_t = 0;
     }
