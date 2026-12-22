@@ -40,6 +40,40 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
     return out;
 }
 
+int64_t Runtime::parked_meet(const std::vector<int32_t>& prompt) {
+    if (o.prompt_cache <= 0) return 0;
+    const int64_t n = (int64_t) prompt.size();
+    const auto bytes = [this](int32_t id) { return token_bytes(id); };
+    int64_t best = 0;
+    const auto live = [&](const std::vector<int32_t>& held) {   // a reply the client sent back in other pieces counts
+        const int64_t h = (int64_t) held.size();
+        const int64_t shared = shared_start(prompt.data(), n, held.data(), h);
+        best = std::max(best, slot_cover(prompt.data(), n, held.data(), h, shared, text_tokenizer_note.empty(), bytes));
+    };
+    for (const bool cvec : {false, true}) {
+        if (conversations) {
+            best = std::max(best, conversations->best(prompt, {}, cvec).tokens);
+            conversations->each_live_ids(cvec, live);
+        }
+        if (disk.enabled()) {
+            best = std::max(best, disk.best(prompt.data(), prompt.size(), {}, cvec).tokens);
+            disk.each_live_ids(cvec, live);
+        }
+    }
+    if (slots_copy_checkpoints())
+        for (size_t b = 0; b < bs.size(); ++b) {
+            if (!bs[b].active) continue;
+            for (const ConvCheckpoint& c : bs[b].checks) {
+                const int64_t cl = (int64_t) c.ids.size();
+                if (cl > best && cl < n && c.imgs.empty() &&
+                    basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()) &&
+                    slot_copy_possible((int) b, cl))
+                    best = cl;
+            }
+        }
+    return best;
+}
+
 uint64_t Runtime::hold_prompt(HeldPrompt&& p) {
     std::lock_guard<std::mutex> lk(gent_mu);
     const uint64_t handle = ++gent_seq;
@@ -92,6 +126,7 @@ void Runtime::prompt_command(const std::string& cmd) {
     for (const SlotMeet& m : slot_meets(p.ids, p.media))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held) +
                  (m.turn ? ":turn" : "");
+    if (!p.media) reply += " cache=" + std::to_string((long long) parked_meet(p.ids));   // pictures are matched by the request
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);
 }

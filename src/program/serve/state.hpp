@@ -459,6 +459,9 @@ public:
         bool turn = false;   ///< the prompt keeps the latest turn, even if the client omitted the reply's thinking
     };
     std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
+    /// The longest start of a text prompt a request can resume from outside the idle slots: a conversation parked in RAM or
+    /// on disk, or a decoding slot's checkpoint where slots copy them.
+    int64_t parked_meet(const std::vector<int32_t>& prompt);
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
     /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.

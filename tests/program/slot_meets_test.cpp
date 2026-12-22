@@ -24,6 +24,7 @@ struct FakeSession final : basalt::model::ModelSession {
 
 struct TestRuntime final : Runtime {
     FakeSession sess{};
+    bool copies = false;
 
     TestRuntime(basalt::program::CommonOptions& opts, basalt::core::ModelFile& mf,
                 std::string& err_s, const int64_t& nv,
@@ -41,6 +42,7 @@ struct TestRuntime final : Runtime {
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
     bool slot0_solo() const override { return false; }
+    bool slots_copy_checkpoints() const override { return copies; }
     void enc_command(const std::string&) override {}
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
@@ -110,6 +112,34 @@ void test_slot_meets_turn() {
 
 }  // namespace
 
+/// A prompt whose conversation left its slot counts what the RAM cache or a decoding slot's checkpoint holds of it.
+void test_parked_meet() {
+    basalt::program::CommonOptions opts{};
+    opts.prompt_cache = 2;
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    rt.bs.resize(1);
+    CHECK(rt.parked_meet({1, 2, 3, 4, 9}) == 0);   // no cache: evicted
+    rt.conversations.emplace(/*budget=*/(size_t) 1 << 20, /*slots=*/4);
+    basalt::core::SavedConversation saved;
+    saved.live = make_cp(ConvCheckpoint::kTurnEnd, {1, 2, 3, 4, 5, 6});
+    saved.checkpoints = {make_cp(ConvCheckpoint::kRoot, {1, 2})};
+    CHECK(rt.conversations->put(std::move(saved)));
+    CHECK(rt.parked_meet({1, 2, 3, 4, 5, 6, 9}) == 6);   // the conversation goes on
+    CHECK(rt.parked_meet({1, 2, 8, 9}) == 2);            // an edited history: only its start
+    CHECK(rt.parked_meet({7, 8, 9}) == 0);
+
+    rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {1, 2, 8})};
+    CHECK(rt.parked_meet({1, 2, 8, 9}) == 2);   // an idle slot has its own entry
+    rt.bs[0].active = true;
+    CHECK(rt.parked_meet({1, 2, 8, 9}) == 2);   // slots that do not copy checkpoints
+    rt.copies = true;
+    CHECK(rt.parked_meet({1, 2, 8, 9}) == 3);
+}
+
 /// A trim while write_beside reads the checkpoints where they lie waits until the write is over.
 void test_trim_waits_for_read() {
     basalt::program::CommonOptions opts{};
@@ -140,6 +170,7 @@ void test_trim_waits_for_read() {
 
 int main() {
     test_slot_meets_turn();
+    test_parked_meet();
     test_trim_waits_for_read();
     if (g_fail) return 1;
     std::printf("slot_meets_test: ok\n");
