@@ -176,7 +176,11 @@ same chunks if no slot decodes by then and the cache has not grown much since. N
 
 The server asks when a request with at most half the tokens to read waits. Each time counts as that request's tokens and
 `YIELD_TOKENS` more, and all of them together may come to the read's own length, so a read takes about twice its time at
-most. A conversation's next turn counts only the tokens past its last one (`_unread`).
+most. A waiting read counts the tokens that pass it the same way; once they reach its own length it is aged and takes
+the next turn, the oldest free aged read first. A conversation's next turn is first guessed from its last prompt
+(`_unread`); once the request holds the control lines, PMATCH's idle-slot matches and its optional trailing
+`cache=<tokens>` replace the guess, and a running read's RESUME reused count sets its yield decision. A request whose
+real unread count is much larger than its guess gives the control lines back and queues again with the real count.
 
 Between two prompt chunks the running conversations get `--beside-decode-percent` of the chunk's time (default 50; `0`
 gives every ready conversation one window), on every model that reads between rounds. A disk-tier write beside the
