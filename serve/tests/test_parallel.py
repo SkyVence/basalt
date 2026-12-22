@@ -980,5 +980,168 @@ class SessionAffinity(PickSlot):
         self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 1)
 
 
+class ControlAgeing(unittest.TestCase):
+    """A waiting read is passed for at most its own length in tokens, then takes its turn."""
+
+    def engine(self):
+        from serve.engine.slots import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.admission = AdmissionQueue()
+        e.wait_lens = []
+        e.waiting = 0
+        e.admitting = 0
+        e.ctl_epoch = 0
+        e.alive = lambda: True
+        return e
+
+    def passes_until_long(self, long_plen, short_plen, max_shorts, gave_way=False):
+        """Run one long waiter against a steady stream of short ones; return the acquisition order."""
+        import queue
+
+        e = self.engine()
+        acquired = queue.Queue()
+        holds = {}
+        threads = []
+        order = []
+
+        def take(name, plen, after_epoch):
+            hold = threading.Event()
+            holds[name] = hold
+            cancel = threading.Event()
+            for _ in e._take_control(cancel, plen, after_epoch=after_epoch):
+                pass
+            order.append(name)
+            acquired.put(name)
+            hold.wait(10)
+            e._release_control()
+
+        def wait_waiting(n):
+            deadline = time.monotonic() + 10
+            with e.slot_cv:
+                while len(e.wait_lens) < n:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self.fail(f"timed out waiting for {n} waiters: {e.wait_lens}")
+                    e.slot_cv.wait(left)
+
+        try:
+            e.ctl.acquire()
+            threads.append(threading.Thread(target=take, args=("long", long_plen, 0 if gave_way else None)))
+            threads[-1].start()
+            wait_waiting(1)
+            threads.append(threading.Thread(target=take, args=("short0", short_plen, None)))
+            threads[-1].start()
+            wait_waiting(2)
+            e.ctl.release()
+            current = acquired.get(timeout=10)
+            n = 1
+            while current != "long" and n < max_shorts:
+                name = f"short{n}"
+                threads.append(threading.Thread(target=take, args=(name, short_plen, None)))
+                threads[-1].start()
+                wait_waiting(2)
+                holds[current].set()
+                current = acquired.get(timeout=10)
+                n += 1
+            if current != "long":
+                holds[current].set()
+                current = acquired.get(timeout=10)
+            for hold in list(holds.values()):
+                hold.set()
+            for th in threads:
+                th.join(10)
+                self.assertFalse(th.is_alive())
+        finally:
+            for hold in list(holds.values()):
+                hold.set()
+            for th in threads:
+                th.join(10)
+            if e.ctl.locked():
+                try:
+                    e.ctl.release()
+                except RuntimeError:
+                    pass
+        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+        return order
+
+    def test_steady_short_traffic_does_not_starve_a_waiting_read(self):
+        order = self.passes_until_long(20000, 100, 8)
+        self.assertEqual(order.index("long"), 4, order)
+        self.assertEqual(order[:5], ["short0", "short1", "short2", "short3", "long"], order)
+
+    def test_a_read_that_gave_way_is_not_starved_either(self):
+        order = self.passes_until_long(20000, 100, 8, gave_way=True)
+        self.assertEqual(order.index("long"), 4, order)
+        self.assertEqual(order[:5], ["short0", "short1", "short2", "short3", "long"], order)
+
+    def test_two_aged_reads_go_in_age_order_and_are_not_passed_by_a_shorter_one(self):
+        import queue
+
+        e = self.engine()
+        acquired = queue.Queue()
+        holds = {}
+        order = []
+        threads = []
+
+        def take(name, plen):
+            hold = threading.Event()
+            holds[name] = hold
+            for _ in e._take_control(threading.Event(), plen):
+                pass
+            order.append(name)
+            acquired.put(name)
+            hold.wait(10)
+            e._release_control()
+
+        def wait_waiting(n):
+            deadline = time.monotonic() + 10
+            with e.slot_cv:
+                while len(e.wait_lens) < n:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self.fail(f"timed out waiting for {n} waiters: {e.wait_lens}")
+                    e.slot_cv.wait(left)
+
+        try:
+            e.ctl.acquire()
+            for name, plen in (("old", 1000), ("young", 1000), ("short0", 100)):
+                threads.append(threading.Thread(target=take, args=(name, plen)))
+                threads[-1].start()
+                wait_waiting(len(threads))
+            e.ctl.release()
+            self.assertEqual(acquired.get(timeout=10), "short0")
+            threads.append(threading.Thread(target=take, args=("short1", 100)))
+            threads[-1].start()
+            wait_waiting(3)
+            holds["short0"].set()
+            self.assertEqual(acquired.get(timeout=10), "old")
+            holds["old"].set()
+            rest = []
+            for _ in range(2):
+                name = acquired.get(timeout=10)
+                rest.append(name)
+                holds[name].set()
+            self.assertEqual(sorted(rest), ["short1", "young"], rest)
+            for hold in list(holds.values()):
+                hold.set()
+            for th in threads:
+                th.join(10)
+                self.assertFalse(th.is_alive())
+        finally:
+            for hold in list(holds.values()):
+                hold.set()
+            for th in threads:
+                th.join(10)
+            if e.ctl.locked():
+                try:
+                    e.ctl.release()
+                except RuntimeError:
+                    pass
+        self.assertEqual(order[:2], ["short0", "old"], order)
+
+
 if __name__ == "__main__":
     unittest.main()
