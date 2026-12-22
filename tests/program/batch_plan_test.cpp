@@ -256,6 +256,39 @@ void prompt_yield() {
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
 
+    struct TurnClock {
+        using duration = std::chrono::milliseconds;
+        using time_point = std::chrono::time_point<TurnClock>;
+        static time_point& at() { static time_point t{}; return t; }
+        static time_point now() { return at(); }
+    };
+    using std::chrono::milliseconds;
+    basalt::program::serve::PromptTurn<TurnClock> turn;
+    int turn_windows = 0;
+    const auto turn_next = [&] { ++turn_windows; TurnClock::at() += milliseconds(100); return true; };
+    const auto turn_read = [&](int ms) { const auto t0 = TurnClock::now(); TurnClock::at() += milliseconds(ms); turn.add(t0); };
+    const auto turn_after = [&](int percent) { turn_windows = 0; return turn.take(percent, ready, turn_next); };
+    check(turn_after(50) && turn_windows == 0, "no read, no turn before the first request");
+    turn_read(1000);
+    check(turn_after(50) && turn_windows == 5, "the slots get half a read's time before the next request's read");
+    check(turn_after(50) && turn_windows == 0, "a read is paid for once");
+    turn_read(400);
+    turn_read(600);
+    check(turn_after(50) && turn_windows == 5, "the parts of one prompt count together");
+    turn_read(1000);
+    TurnClock::at() += milliseconds(300);
+    check(turn_after(50) && turn_windows == 2, "time since the read ended counts");
+    turn_read(1000);
+    check(turn_after(0) && turn_windows == 0, "0 percent reads the prompts back to back");
+    turn_read(1000);
+    turn.clear();
+    check(turn_after(50) && turn_windows == 0, "a share given between chunks is not given again");
+    turn_read(1000);
+    check(!turn.take(50, ready, [] { return false; }), "a failed window ends the turn");
+    turn_read(1000);
+    turn_windows = 0;
+    check(turn.take(50, [] { return false; }, turn_next) && turn_windows == 0, "no ready slot, no turn");
+
     using basalt::program::serve::prompt_first_windows_before_read;
     constexpr int kNoBeside = (std::numeric_limits<int>::max)();
     check(prompt_first_windows_before_read(true, 16384, 8192, 16384, kNoBeside),

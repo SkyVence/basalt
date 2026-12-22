@@ -193,6 +193,16 @@ Flow SessionRequest::read_to(int64_t to) {
                           (long long) at, (long long) n, yielded_slot);
         return Flow::quit;
     };
+    // Reads of several requests in a row leave the running slots their share between them, as the chunks of one do.
+    if (at == read_from && at < to && rt_.batch_running()) {
+        mark_first_phase(FirstTokenTiming::Other);
+        if (!rt_.prompt_turn.take(runtime_.o.beside_decode_percent,
+                                  [&] { return !runtime_.halted() && rt_.read_window_ready(); },
+                                  [&] { return rt_.next_batch_window(); })) return Flow::error;
+        if (!rt_.drain_split_pipeline()) return Flow::error;
+        mark_first_phase(FirstTokenTiming::Slots);
+        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+    }
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
     mark_first_phase(FirstTokenTiming::Other);
     if (at < to && !rt_.pool_yield_read(rt_.active_slot(), n - at)) return Flow::error;
@@ -212,6 +222,7 @@ Flow SessionRequest::read_to(int64_t to) {
         bool image = !coalesce_mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
+        const auto read_start = Clock::now();
         // Every span reports from its own start, even when the model reuses a prompt workspace.
         basalt::model::PrefillRequest pr;
         const int64_t base = at;
@@ -266,6 +277,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
                 r = rt_.session().prefill_chunk(pr);
+                rt_.prompt_turn.add(read_start);
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (!runtime_.halted()) at = end;
@@ -273,6 +285,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const Block& b = blocks_[next_block_++];
             mark_first_phase(FirstTokenTiming::Other);
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid, pr);
+            rt_.prompt_turn.add(read_start);
             mark_first_phase(FirstTokenTiming::Read);
             at += b.n_rows;
         } else {
@@ -320,6 +333,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+                if (!beside) rt_.prompt_turn.add(read_start);
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
@@ -344,6 +358,7 @@ Flow SessionRequest::read_to(int64_t to) {
                     if (!prompt_decode_windows(start, runtime_.o.beside_decode_percent,
                                                [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
+                    rt_.prompt_turn.clear();
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     mark_first_phase(FirstTokenTiming::Slots);
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }

@@ -102,6 +102,28 @@ bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, int decod
     return true;
 }
 
+/// Prompt time read while the slots stood still, and their share of it before the next request's read.
+template <class Clock>
+struct PromptTurn {
+    typename Clock::duration read{};
+    typename Clock::time_point ended{};
+
+    void add(typename Clock::time_point start) {
+        ended = Clock::now();
+        read += ended - start;
+    }
+    void clear() { read = {}; }
+    /// Run ready windows until `decode_percent` of the read time has passed since the read ended; 0 runs none.
+    template <class Ready, class Next>
+    bool take(int decode_percent, Ready ready, Next next) {
+        const auto until = ended + read * decode_percent / 100;
+        clear();
+        while (Clock::now() < until && ready())
+            if (!next()) return false;
+        return true;
+    }
+};
+
 /// Chunk grid boundary and optional next-chunk lookahead span for a gridded text read in [at, text_end).
 struct PromptGridSlice {
     int grid = 0;

@@ -94,7 +94,8 @@ decoding slots' experts where they are, so it does not change their replies. On 
 borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties. Qwen4 reads a long prompt
 in chunks between the slots' windows: `--beside-chunk-tokens` sets the chunk (default 8192, 4096 with a peer card; a
 multiple of 256 from 2048 to 65536, at least 4096 with a peer card) and `--beside-decode-percent` sets the share of
-the chunk's time the slots get between chunks (default 50; `0` gives each ready slot one window).
+the chunk's time the slots get between chunks (default 50; `0` gives each ready slot one window). They get the same share of a
+prompt's time before the next request's prompt is read (`0`: none).
 
 ## The console log
 

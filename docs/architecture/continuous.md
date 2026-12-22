@@ -184,7 +184,9 @@ real unread count is much larger than its guess gives the control lines back and
 
 Between two prompt chunks the running conversations get `--beside-decode-percent` of the chunk's time (default 50; `0`
 gives every ready conversation one window), on every model that reads between rounds. A disk-tier write beside the
-slots keeps its fixed half of its own gap.
+slots keeps its fixed half of its own gap. The next request's read waits the same way (`PromptTurn`): the running
+conversations first get that share of the last read's time, less the time since it ended, so short prompts in a row do not
+hold them for all the reads. `0` reads them back to back.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports
