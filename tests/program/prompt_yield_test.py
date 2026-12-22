@@ -4,7 +4,9 @@
     prompt_yield_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
 --image also tests a yield at the end of a projected image block, then a second yield during admission.
-Requires a GPU. Exercises both slot zero and a secondary slot through the native protocol, without HTTP.
+Every prompt is also read without a pause in an engine of its own, and the paused read's greedy reply must equal that one's.
+--long sets the tokens of the long prompt's second turn. Requires a GPU. Exercises both slot zero and a secondary slot
+through the native protocol, without HTTP.
 The short admission may defer its first token or send it at admission: its BDONE must precede the long read's REUSED.
 """
 from __future__ import annotations
@@ -15,7 +17,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from batch_stop_test import Engine
+from batch_stop_test import Engine, default_fixtures
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from batch_identity import fixture_ids  # noqa: E402
 
 
 def send(eng: Engine, kind: str, slot: int, ids: list[int], more: bool = False, image: Path | None = None,
@@ -123,11 +128,20 @@ def resume_beside_short(eng: Engine, slot: int, ids: list[int], short: list[int]
     return tokens
 
 
+def long_prompt(model: str, slot: int, long: int) -> list[int]:
+    """Two turns that repeat a passage, then its first tokens: the reply goes on with it, whatever the experts' last bits."""
+    ids = fixture_ids(default_fixtures(model), ("prose", "conv")[slot])
+    passage = [t for t in map(int, ids.split(",")) if t != 9][:512]
+    again = passage * (long // len(passage) + 9)
+    return again[:4096] + [9, 12] + again[:long] + [9, 13] + passage[:64]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("engine")
     parser.add_argument("model")
     parser.add_argument("--image", action="store_true")
+    parser.add_argument("--long", type=int, default=65536)
     args, extra = parser.parse_known_args()
     if extra and extra[0] == "--":
         extra = extra[1:]
@@ -143,20 +157,29 @@ def main() -> int:
                 row = struct.pack("<2304f", *(scale * (i % 23 - 11) for i in range(2304)))
                 path.write_bytes(header + row * (image_end - image_start))
             extra = ["--vision-external", "--image-pad-id", str(image_token), "--prompt-cache-root", "0", *extra]
-        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "2",
-                      "--turn-token", "9", "--prompt-cache-root", "2048", "--max-context", "80000", *extra],
-                     Path(tmp) / "engine.log")
+        command = [args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "2",
+                   "--turn-token", "9", "--prompt-cache-root", "2048", "--max-context", "80000", *extra]
+        prompts = [long_prompt(args.model, slot, args.long) for slot in (0, 1)]
+        if image:
+            for prompt in prompts:
+                prompt[image_start:image_end] = [image_token] * (image_end - image_start)
+        eng = Engine(command, Path(tmp) / "whole.log")
+        try:
+            whole = [solo(eng, slot, prompts[slot], image)[1] for slot in (0, 1)]
+        finally:
+            eng.stop()
+        eng = Engine(command, Path(tmp) / "engine.log")
         try:
             for slot in (0, 1):
-                prompt = [5 + 2 * slot] * 4096 + [9, 12] + [6 + 2 * slot] * 65536 + [9, 13, 5]
-                if image:
-                    prompt[image_start:image_end] = [image_token] * (image_end - image_start)
+                prompt = prompts[slot]
                 short = [10 + slot] * 200 + [9, 13, 5]
                 solo(eng, 1 - slot, short)
                 at = park(eng, slot, prompt, image, image_end if image else 0)
                 if image:
                     at = park(eng, slot, prompt, image, resumed_at=at)
                 tokens = resume_beside_short(eng, slot, prompt, short, at, image)
+                if tokens != whole[slot]:
+                    raise RuntimeError(f"slot {slot}: the paused read answers otherwise: {tokens}, not {whole[slot]}")
                 reused, replay = solo(eng, slot, prompt, image)
                 if reused < len(prompt) - 1 or replay != tokens:
                     raise RuntimeError(f"slot {slot}: completed replay lost its prefix or greedy answer: {reused}, {tokens}, {replay}")

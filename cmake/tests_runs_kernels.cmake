@@ -89,6 +89,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
+# the row count from which a batch window shares its missed experts with the bus (same model variable; needs experts in RAM)
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME bus_rows_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bus_rows_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(bus_rows_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+endif()
+
 # a pass that continues a reply takes no turn checkpoint inside it (same model variable as above)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME reply_checkpoint_test
