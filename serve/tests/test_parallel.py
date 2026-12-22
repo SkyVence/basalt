@@ -1032,10 +1032,12 @@ class UnreadMatch(unittest.TestCase):
         e._hold_prompt = lambda ids, emb: (1, len(ids))
         return e
 
-    def run_read(self, e, prompt_len, wait_len=None, resume=None):
-        """Finish one batch admission of `prompt_len` tokens, adding a waiting request while it reads."""
+    def run_read(self, e, prompt_len, wait_len=None, resume=None, passed=0):
+        """Finish one batch admission of `prompt_len` tokens, adding a waiting request while it reads. `passed`: the
+        tokens that passed it while it waited."""
         def take_control(cancel, plen, after_epoch=None, wait=None):
             e.ctl.acquire()
+            wait[1] = passed
             if False:
                 yield None
             return True
@@ -1088,6 +1090,13 @@ class UnreadMatch(unittest.TestCase):
         e._meet = lambda handle, born: (PoolMatches([0, 0], cache=0), set())
         sent = self.run_read(e, 100400, wait_len=1000)
         self.assertTrue(any(x.startswith("BYIELD ") for x in sent), sent)
+
+    def test_a_read_passed_by_its_own_length_is_not_interrupted(self):
+        for passed, gives_way in ((50000, True), (100400, False)):
+            e = self.engine({})
+            e._meet = lambda handle, born: (PoolMatches([0, 0], cache=0), set())
+            sent = self.run_read(e, 100400, wait_len=1000, passed=passed)
+            self.assertEqual(any(x.startswith("BYIELD ") for x in sent), gives_way, sent)
 
     def test_an_edited_history_counts_only_the_part_pmatch_covers(self):
         e = self.engine({"s": 100000})

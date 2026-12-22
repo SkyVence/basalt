@@ -60,6 +60,7 @@ class EngineBatch:
         matched = False               # PMATCH has answered: unread uses the matches instead of the session guess
         match_cache: int | None = None
         recounted = False             # the real count already sent the request back to the queue once
+        admit_held = 0                # the tokens held when the running admission took its slot
         wait_state = [0, 0]           # this request's arrival order and tokens passed while waiting
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
@@ -91,10 +92,9 @@ class EngineBatch:
         def unread(reading: bool = False) -> int:   # ... of which the engine has yet to read so many
             if not matched:
                 return max(0, size() - guess_held)
-            if reading:
+            if reading:             # what the engine reused, or before it says so what the admission counted on
                 reused = self.prompt_progress().get("cache")
-                if reused is not None:
-                    return max(0, size() - int(reused))
+                return max(0, size() - (admit_held if reused is None else int(reused)))
             held = max(meets(), default=0)
             held = max(held, match_cache) if match_cache is not None else max(held, guess_held)
             return max(0, size() - held)
@@ -127,10 +127,8 @@ class EngineBatch:
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
 
-        def hold_admitted(slot: int) -> None:   # admission overwrites the slot; the match it was picked for stays valid
-            self._hold(slot, 0)
-            if epoch:
-                epoch[slot] = self.slot_epoch[slot]
+        def may_yield() -> bool:    # a read passed by its own length of tokens is not asked to give way again
+            return can_yield() and (wait_state[1] == 0 or wait_state[1] < unread(True))
 
         def sync_resume(base_out: int) -> None:
             nonlocal cap_limit, eff_prompt, eff_cap_seen, resume_synced
@@ -217,7 +215,8 @@ class EngineBatch:
                         stamps.setdefault("admitted", time.time())
                     run0, run_size, yield_sent = len(out), size(), False
                     if solo_slot is not None:
-                        hold_admitted(solo_slot)                # the run overwrites what the slot held
+                        admit_held = size() - unread()
+                        self._hold(solo_slot, 0)                # the run overwrites what the slot held
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -233,7 +232,7 @@ class EngineBatch:
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            if (not yield_sent and not out and can_yield() and
+                            if (not yield_sent and not out and may_yield() and
                                     (cost := self._shorter_waiting(unread(True), 2 if solo_slot is None else 1, yield_spent))):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
@@ -393,7 +392,8 @@ class EngineBatch:
                         stamped = stamps is not None and "admitted" not in stamps
                         if stamped:
                             stamps["admitted"] = time.time()
-                        hold_admitted(slot)                     # admission overwrites the slot
+                        admit_held = size() - unread()
+                        self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                         self._ctl_erred = False
@@ -401,7 +401,7 @@ class EngineBatch:
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked, yield_cost
-                            if (not asked and can_yield() and
+                            if (not asked and may_yield() and
                                     (cost := self._shorter_waiting(unread(True), spent=yield_spent))):
                                 self._send(f"BYIELD {slot}")
                                 asked, yield_cost = True, cost
