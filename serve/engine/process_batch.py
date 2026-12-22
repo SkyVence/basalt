@@ -60,6 +60,7 @@ class EngineBatch:
         matched = False               # PMATCH has answered: unread uses the matches instead of the session guess
         match_cache: int | None = None
         recounted = False             # the real count already sent the request back to the queue once
+        wait_state = [0, 0]           # this request's arrival order and tokens passed while waiting
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
             nonlocal handle, meet, epoch, turns, matched, match_cache
@@ -115,7 +116,8 @@ class EngineBatch:
             self._release_control()
             holding = False
             ok = yield from self._take_control(cancel, unread(),
-                                               after_epoch=self.ctl_epoch if gave_way else None)
+                                               after_epoch=self.ctl_epoch if gave_way else None,
+                                               wait=wait_state)
             if not ok:
                 return False
             holding, born = True, self.gen
@@ -153,7 +155,7 @@ class EngineBatch:
                 if eff_prompt is not None:
                     self.last["effective_prompt"] = eff_prompt
         asked_plen = unread()
-        ok = yield from self._take_control(cancel, asked_plen)
+        ok = yield from self._take_control(cancel, asked_plen, wait=wait_state)
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -174,7 +176,7 @@ class EngineBatch:
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
                     asked_plen = unread()
-                    ok = yield from self._take_control(cancel, asked_plen)
+                    ok = yield from self._take_control(cancel, asked_plen, wait=wait_state)
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -325,7 +327,7 @@ class EngineBatch:
                             if refresh:
                                 if not holding:
                                     asked_plen = unread()
-                                    ok = yield from self._take_control(cancel, asked_plen)
+                                    ok = yield from self._take_control(cancel, asked_plen, wait=wait_state)
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
@@ -335,7 +337,7 @@ class EngineBatch:
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
                             asked_plen = unread()
-                            ok = yield from self._take_control(cancel, asked_plen)
+                            ok = yield from self._take_control(cancel, asked_plen, wait=wait_state)
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -356,7 +358,8 @@ class EngineBatch:
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
                             asked_plen = unread()
-                            ok = yield from self._take_control(cancel, asked_plen, after_epoch=ctl_epoch)
+                            ok = yield from self._take_control(cancel, asked_plen, after_epoch=ctl_epoch,
+                                                               wait=wait_state)
                             if not ok:
                                 return
                             holding, born = True, self.gen

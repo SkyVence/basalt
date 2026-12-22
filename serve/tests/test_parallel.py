@@ -409,7 +409,7 @@ class GiveWayCancel(unittest.TestCase):
         e._hold_prompt = lambda ids, emb: (1, len(ids))
         e._meet = lambda handle, born: ([0, 0], set())
 
-        def take_control(cancel, prompt_size, after_epoch=None):
+        def take_control(cancel, prompt_size, after_epoch=None, wait=None):
             e.ctl.acquire()
             if False:
                 yield None
@@ -1034,7 +1034,7 @@ class UnreadMatch(unittest.TestCase):
 
     def run_read(self, e, prompt_len, wait_len=None, resume=None):
         """Finish one batch admission of `prompt_len` tokens, adding a waiting request while it reads."""
-        def take_control(cancel, plen, after_epoch=None):
+        def take_control(cancel, plen, after_epoch=None, wait=None):
             e.ctl.acquire()
             if False:
                 yield None
@@ -1266,14 +1266,114 @@ class ControlAgeing(unittest.TestCase):
         return order
 
     def test_steady_short_traffic_does_not_starve_a_waiting_read(self):
-        order = self.passes_until_long(20000, 100, 8)
-        self.assertEqual(order.index("long"), 4, order)
-        self.assertEqual(order[:5], ["short0", "short1", "short2", "short3", "long"], order)
+        short_plen = 100
+        cost = short_plen + ProcessEngine.YIELD_TOKENS
+        long_plen = 5 * cost
+        order = self.passes_until_long(long_plen, short_plen, 12)
+        self.assertEqual(order.index("long"), 5, order)
+        self.assertEqual(order[:6], ["short0", "short1", "short2", "short3", "short4", "long"], order)
+        passed = order.index("long") * cost
+        self.assertLessEqual(passed, long_plen)
 
     def test_a_read_that_gave_way_is_not_starved_either(self):
-        order = self.passes_until_long(20000, 100, 8, gave_way=True)
-        self.assertEqual(order.index("long"), 4, order)
-        self.assertEqual(order[:5], ["short0", "short1", "short2", "short3", "long"], order)
+        short_plen = 100
+        cost = short_plen + ProcessEngine.YIELD_TOKENS
+        long_plen = 5 * cost
+        order = self.passes_until_long(long_plen, short_plen, 12, gave_way=True)
+        self.assertEqual(order.index("long"), 5, order)
+        self.assertEqual(order[:6], ["short0", "short1", "short2", "short3", "short4", "long"], order)
+
+    def test_an_aged_waiter_keeps_its_passed_tokens_and_arrival(self):
+        import queue
+
+        e = self.engine()
+        e.wait_seq = 10
+        state = [7, 2000]
+        acquired = queue.Queue()
+        holds = {}
+
+        def take(name, plen, wait=None):
+            holds[name] = threading.Event()
+            for _ in e._take_control(threading.Event(), plen, wait=wait):
+                pass
+            acquired.put(name)
+            holds[name].wait(10)
+            e._release_control()
+
+        threads = [threading.Thread(target=take, args=("long", 5000, state)),
+                   threading.Thread(target=take, args=("short0", 100))]
+        e.ctl.acquire()
+        for th in threads:
+            th.start()
+        try:
+            deadline = time.monotonic() + 10
+            with e.slot_cv:
+                while len(e.wait_lens) < 2:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self.fail("waiters did not queue")
+                    e.slot_cv.wait(min(left, 0.01))
+                self.assertEqual(e.wait_lens[0][2:4], [7, 2000])
+            e.ctl.release()
+            self.assertEqual(acquired.get(timeout=10), "short0")
+            threads.append(threading.Thread(target=take, args=("short1", 100)))
+            threads[-1].start()
+            deadline = time.monotonic() + 10
+            with e.slot_cv:
+                while len(e.wait_lens) < 2:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self.fail("the second short request did not queue")
+                    e.slot_cv.wait(min(left, 0.01))
+            holds["short0"].set()
+            self.assertEqual(acquired.get(timeout=10), "long")
+            holds["long"].set()
+            self.assertEqual(acquired.get(timeout=10), "short1")
+            for hold in list(holds.values()):
+                hold.set()
+            for th in threads:
+                th.join(10)
+                self.assertFalse(th.is_alive())
+        finally:
+            for hold in list(holds.values()):
+                hold.set()
+            for th in threads:
+                th.join(10)
+            if e.ctl.locked():
+                try:
+                    e.ctl.release()
+                except RuntimeError:
+                    pass
+        self.assertEqual(list(acquired.queue), [])
+        self.assertEqual(state, [7, 2000 + 100 + e.YIELD_TOKENS])
+
+    def test_the_a_b_c_waiters_leave_one_free(self):
+        e = self.engine()
+        entries = [[10000, 0, 1, 0], [40000, 0, 2, 5000], [100000, 0, 3, 95000]]
+        with e.slot_cv:
+            e.wait_lens[:] = entries
+            free = [name for name, entry in zip("ABC", entries) if not e._waiter_blocked(entry)]
+        self.assertEqual(free, ["A"])
+
+    def test_some_waiter_is_always_free(self):
+        import random
+
+        e = self.engine()
+        rng = random.Random(0)
+        for _ in range(5000):
+            entries = []
+            for i in range(rng.randint(1, 8)):
+                plen = rng.randint(1, 10000)
+                passed = rng.choice([0, rng.randint(1, plen), rng.randint(plen, 2 * plen + 8192)])
+                entries.append([plen, rng.randint(0, 1), i + 1, passed])
+            with e.slot_cv:
+                e.wait_lens[:] = entries
+                free = [entry for entry in entries if not e._waiter_blocked(entry)]
+            self.assertTrue(free, entries)
+            aged = [entry for entry in entries if entry[3] > 0 and entry[3] >= entry[0]]
+            if aged:
+                self.assertEqual(len(free), 1, entries)
+                self.assertIn(free[0], aged, entries)
 
     def test_two_aged_reads_go_in_age_order_and_are_not_passed_by_a_shorter_one(self):
         import queue
@@ -1339,6 +1439,7 @@ class ControlAgeing(unittest.TestCase):
                 except RuntimeError:
                     pass
         self.assertEqual(order[:2], ["short0", "old"], order)
+        self.assertEqual(sorted(order), ["old", "short0", "short1", "young"], order)
 
 
 if __name__ == "__main__":

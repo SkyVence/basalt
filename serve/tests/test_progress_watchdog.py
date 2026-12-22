@@ -446,7 +446,7 @@ class BatchReaderTest(unittest.TestCase):
         e.prompt_progress = lambda: {}
         e.sampling_keys = lambda s: ""
 
-        def take(cancel, prompt_size, after_epoch=None):
+        def take(cancel, prompt_size, after_epoch=None, wait=None):
             if False:
                 yield None
             return True

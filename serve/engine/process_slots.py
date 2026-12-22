@@ -209,45 +209,47 @@ class EngineSlots:
         """A read of `plen` tokens that has spent `spent` giving way may give way again at `cost`: the first pass is always allowed, later ones fit within its own length."""
         return spent == 0 or spent + cost <= plen
 
-    def _waiter_before(self, entry: list, other: list) -> bool:
-        """Whether waiting entry `other` takes its turn before `entry` (slot_cv held). Waiters are
-        [plen, gave way, arrival, tokens passed]."""
-        entry_passed = entry[3] if len(entry) > 3 else 0
-        other_passed = other[3] if len(other) > 3 else 0
-        entry_seq = entry[2] if len(entry) > 2 else 0
-        other_seq = other[2] if len(other) > 2 else 0
-        entry_cost = entry[0] + self.YIELD_TOKENS
-        other_cost = other[0] + self.YIELD_TOKENS
-        entry_rejects_other = not self._within_budget(entry[0], entry_passed, other_cost)
-        other_rejects_entry = not self._within_budget(other[0], other_passed, entry_cost)
-        other_claim = other[0] * 2 <= entry[0] or (not entry[1] and other[1] and other[0] < entry[0] * 2)
-        entry_claim = entry[0] * 2 <= other[0] or (not other[1] and entry[1] and entry[0] < other[0] * 2)
-        if entry_rejects_other and other_rejects_entry:
-            # both may not be passed: an existing priority stands, else the oldest goes first
-            if other_claim != entry_claim:
-                return other_claim
-            return other_seq < entry_seq
-        if other_rejects_entry:
-            return True
-        if entry_rejects_other:
-            return False
-        if other_claim and entry_claim:
-            return other_seq < entry_seq
-        return other_claim
+    def _aged(self, entry: list) -> bool:
+        """Whether the tokens that passed this waiter have reached its own length (slot_cv held)."""
+        passed = entry[3] if len(entry) > 3 else 0
+        return passed > 0 and passed >= entry[0]
 
-    def _blocked(self, entry: list) -> bool:
-        """Whether another waiter takes its turn before this entry (slot_cv held)."""
-        return any(self._waiter_before(entry, e) for e in self.wait_lens if e is not entry)
+    def _rule_blocked(self, entry: list, others: list) -> bool:
+        """The original ordering rules over `others` (slot_cv held)."""
+        return any(e is not entry and (
+            e[0] * 2 <= entry[0] or (not entry[1] and e[1] and e[0] < entry[0] * 2))
+            for e in others)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _waiter_blocked(self, entry: list) -> bool:
+        """Whether another waiter takes its turn before this entry (slot_cv held). Aged waiters take their turn
+        before everyone else, the oldest free aged one first; within a group the length and gave-way rules stand."""
+        aged = [e for e in self.wait_lens if self._aged(e)]
+        if aged:
+            free = [e for e in aged if not self._rule_blocked(e, aged)]
+            oldest = min(free or aged, key=lambda e: e[2] if len(e) > 2 else 0)
+            return entry is not oldest
+        return self._rule_blocked(entry, self.wait_lens)
+
+    def _should_have_waited(self, plen: int, gave_way: bool = False) -> bool:
+        """Whether a request of `plen` tokens should wait behind a waiter now."""
+        with self.slot_cv:
+            return self._waiter_blocked([plen, int(gave_way), 0, 0])
+
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, wait: list | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens to read
-        (_unread). `after_epoch`: this read gave way. Waiters are passed for at most their own length in tokens, then
-        take their turn; a read that gave way waits behind shorter ones until its budget is used up."""
+        (_unread). `after_epoch`: this read gave way. Each waiter counts the tokens that pass it (their length plus
+        YIELD_TOKENS); once that reaches its own length it is aged and takes its turn, oldest aged first. `wait`:
+        [arrival, passed] carried across waits of one request (None: a new waiter)."""
         entry = [plen, int(after_epoch is not None), 0, 0]
         with self.slot_cv:
             self.waiting += 1
-            self.wait_seq = getattr(self, "wait_seq", 0) + 1
-            entry[2] = self.wait_seq
+            if wait is not None and wait[0]:
+                entry[2], entry[3] = wait[0], wait[1]
+            else:
+                self.wait_seq = getattr(self, "wait_seq", 0) + 1
+                entry[2] = self.wait_seq
+                if wait is not None:
+                    wait[0] = entry[2]
             self.wait_lens.append(entry)
         beat = time.monotonic()
         acquired = False
@@ -257,12 +259,12 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    blocked = self._blocked(entry)
+                    blocked = self._waiter_blocked(entry)
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or not blocked
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = self._blocked(entry)
+                        behind = self._waiter_blocked(entry)
                     if self.alive() and not behind:
                         acquired = True
                         break
@@ -280,6 +282,8 @@ class EngineSlots:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
                 self.wait_lens[:] = [e for e in self.wait_lens if e is not entry]
+                if wait is not None:
+                    wait[0], wait[1] = entry[2], entry[3]
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
@@ -322,13 +326,6 @@ class EngineSlots:
             shortest = min(e[0] for e in self.wait_lens)
         cost = shortest + self.YIELD_TOKENS
         return cost if shortest * 2 <= plen and self._within_budget(plen, spent, cost) else 0
-
-    def _should_have_waited(self, plen: int, gave_way: bool = False) -> bool:
-        """Whether a request of `plen` tokens should wait behind a waiter now: a waiting request at most half its
-        length goes first, and a read that gave way is not passed by a longer one."""
-        with self.slot_cv:
-            return any(e[0] * 2 <= plen or (not gave_way and e[1] and e[0] < plen * 2)
-                       for e in self.wait_lens)
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
