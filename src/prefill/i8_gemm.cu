@@ -143,6 +143,30 @@ __device__ __forceinline__ void fcp_commit() { asm volatile("cp.async.commit_gro
 template <int N> __device__ __forceinline__ void fcp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
 __device__ __forceinline__ void fread_fence() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 
+// A stage's [rows][SSTRIDE] weights of the int8 head's bit planes, staged as the 64 bytes two blocks of 32 values keep
+// (their nibbles, then their bits 6..7, then their bits 0..1), decoded in place into the int8 codes: two adjacent lanes a
+// row, a block each; a row's reads end before its writes.  Every lane runs the same rounds.
+__device__ __forceinline__ void decode_planes_sm86(unsigned char* ws, int rows, int tid, int nt) {
+    for (int base = 0; base < rows * 2; base += nt) {
+        const int it = base + tid, row = it >> 1, j = it & 1;
+        const bool on = it < rows * 2;
+        unsigned char* r = ws + row * SSTRIDE;
+        uint32_t q[8];
+        if (on) {
+            basalt::kernels::i8p::Block b;
+            b.nib = *reinterpret_cast<const uint4*>(r + 16 * j);
+            b.top = *reinterpret_cast<const uint2*>(r + 32 + 8 * j);
+            b.low = *reinterpret_cast<const uint2*>(r + 48 + 8 * j);
+            basalt::kernels::i8p::codes(b, q);
+        }
+        __syncwarp();
+        if (on) {
+            *reinterpret_cast<uint4*>(r + 32 * j) = make_uint4(q[0], q[1], q[2], q[3]);
+            *reinterpret_cast<uint4*>(r + 32 * j + 16) = make_uint4(q[4], q[5], q[6], q[7]);
+        }
+    }
+}
+
 // One CTA of the fallback: C's tile (BT tokens x BR rows), C::WT x C::WR warps over it, SBK values of K a stage.
 template <class C>
 __device__ __forceinline__ void gemm_sm86(const Args& p) {
@@ -180,7 +204,12 @@ __device__ __forceinline__ void gemm_sm86(const Args& p) {
         }
         for (int task = (int) threadIdx.x; task < C::BR * (SBK / 16); task += C::NT) {
             const int row = task / (SBK / 16), seg = task - row * (SBK / 16);
-            fcp16(ws + row * SSTRIDE + seg * 16, w_codes + (int64_t) (row0 + row) * K + k0 + seg * 16);
+            int64_t at = k0 + seg * 16;
+            if (sg.planes) {   // the stage's two blocks of its 128-value tile: their nibbles, bits 6..7, bits 0..1
+                const int b = (int) (k0 % BK) / 32;
+                at = k0 - k0 % BK + (seg < 2 ? 16 * (b + seg) : seg == 2 ? 64 + 8 * b : 96 + 8 * b);
+            }
+            fcp16(ws + row * SSTRIDE + seg * 16, w_codes + (int64_t) (row0 + row) * K + at);
         }
     };
 
@@ -202,6 +231,10 @@ __device__ __forceinline__ void gemm_sm86(const Args& p) {
             fcp_wait<0>();
         }
         __syncthreads();
+        if (sg.planes) {
+            decode_planes_sm86(wt + (kt & 1) * C::BR * SSTRIDE, C::BR, tid, C::NT);
+            __syncthreads();
+        }
         if (compute) {
             const unsigned char* as = act + (kt & 1) * C::BT * SSTRIDE;
             const unsigned char* ws = wt + (kt & 1) * C::BR * SSTRIDE;
