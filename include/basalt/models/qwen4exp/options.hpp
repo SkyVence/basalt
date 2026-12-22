@@ -143,6 +143,9 @@ struct Options : CommonOptions {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// --beside-chunk-tokens: prompt chunk rows while other slots decode; unset: 8192 (4096 with a peer card).
+    int beside_chunk_tokens = model::flag_default::beside_chunk_tokens;
+    bool beside_chunk_given = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).

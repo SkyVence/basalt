@@ -180,6 +180,8 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prefill` | entry or engine | `auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
+| `beside-chunk-tokens` | entry or engine | tokens: a multiple of 256, 2048 to 65536 (at least 4096 with a peer card) | 8192 (4096 with a peer card) | Flash-Next and Qwen4-35B-A3B. Tokens of a prompt chunk read while other conversations decode; the running conversations run their windows between chunks. A read shorter than two chunks stays one part. [continuous batching](../architecture/continuous.md#reading-beside-decode-windows) |
+| `beside-decode-percent` | entry or engine | percent, 0 to 1000 | 50 | Time the running conversations get between two prompt chunks, as a percentage of the chunk's time. `0` gives every ready conversation one window. Applies to every model that reads between rounds. Flash-Next and Qwen4-35B-A3B: see `beside-chunk-tokens`. |
 | `prefill-cpu-share` | entry or engine | 0 to 1 | 0.6 | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | entry or engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |

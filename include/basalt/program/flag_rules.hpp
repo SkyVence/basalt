@@ -55,4 +55,14 @@ inline void log_vram_reserve(const char* tag, const VramReserve& r) {
     basalt::log::info(tag, "VRAM reserve: %s", vram_reserve_line(r).c_str());
 }
 
+/// The largest --beside-decode-percent: ten times the chunk's time between chunks.
+inline constexpr int kBesideDecodePercentMax = 1000;
+
+/// The refusal of a --beside-decode-percent value, or null when it is valid.
+inline const char* beside_decode_percent_error(int percent) {
+    if (percent < 0 || percent > kBesideDecodePercentMax)
+        return "--beside-decode-percent must be from 0 to 1000";
+    return nullptr;
+}
+
 }  // namespace basalt::program

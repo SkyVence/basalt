@@ -137,6 +137,9 @@ struct CommonOptions {
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     /// Read by the models with an MTP; the serve INFO line reports it for every model.
     int mtp_max_t = model::flag_default::mtp_max_t;
+    /// --beside-decode-percent: time the running conversations get between two prompt chunks, as a percentage of
+    /// the chunk's time (0: one window).
+    int beside_decode_percent = model::flag_default::beside_decode_percent;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.

@@ -319,6 +319,12 @@ target_link_libraries(qwen4exp_kv_disk_options_test PRIVATE model_qwen4exp warni
 basalt_embed_manifest(qwen4exp_kv_disk_options_test)
 basalt_cpu_test(NAME qwen4exp_kv_disk_options_test COMMAND qwen4exp_kv_disk_options_test)
 set_tests_properties(qwen4exp_kv_disk_options_test PROPERTIES TIMEOUT 60)
+add_executable(qwen4exp_beside_chunk_test tests/models/qwen4exp/cli/beside_chunk_test.cpp)
+target_include_directories(qwen4exp_beside_chunk_test PRIVATE src)
+target_link_libraries(qwen4exp_beside_chunk_test PRIVATE warnings)
+basalt_embed_manifest(qwen4exp_beside_chunk_test)
+basalt_cpu_test(NAME qwen4exp_beside_chunk_test COMMAND qwen4exp_beside_chunk_test)
+set_tests_properties(qwen4exp_beside_chunk_test PROPERTIES TIMEOUT 60)
 
 # the start's reason for a layer split's second chain being off (CPU only, header only)
 add_executable(pipe_batch_gate_test tests/program/pipe_batch_gate_test.cpp)

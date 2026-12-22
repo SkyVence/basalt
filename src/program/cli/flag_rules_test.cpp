@@ -41,5 +41,9 @@ int main() {
     check(vram_reserve_line(resolve_vram_reserve(true, 500, 1024, 0)) == "500 MiB (--vram-reserve-mib)", "log line, given");
     check(vram_reserve_line(resolve_vram_reserve(false, 0, 1024, 0)) == "1024 MiB (the model's default)", "log line, default");
     check(vram_reserve_line(resolve_vram_reserve(true, 0, 1024, 128)).find("raised to it") != std::string::npos, "log line, raised");
+    check(beside_decode_percent_error(0) == nullptr && beside_decode_percent_error(50) == nullptr &&
+          beside_decode_percent_error(1000) == nullptr, "--beside-decode-percent takes 0 to 1000");
+    check(beside_decode_percent_error(-1) != nullptr && beside_decode_percent_error(1001) != nullptr,
+          "--beside-decode-percent refuses values outside 0 to 1000");
     return failures != 0;
 }

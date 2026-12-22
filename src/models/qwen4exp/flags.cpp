@@ -7,6 +7,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "models/qwen4exp/cli/beside_chunk.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -26,6 +27,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     basalt::core::Diag& diag = basalt::core::diagnostics();
     const std::string text = value.text != nullptr ? value.text : "";
     switch (row.id) {
+    case Flag::beside_chunk_tokens: o.beside_chunk_tokens = (int) value.number; o.beside_chunk_given = true; break;
     case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
     case Flag::dump_residual: o.dump_residual = text; break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
@@ -164,6 +166,10 @@ const model::KvFormats& kv_formats() {
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (const char* why = cli::beside_chunk_error(o.beside_chunk_tokens, false)) {
+        basalt::log::error("basalt generate", "%s", why);
+        return 2;
+    }
     if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
     if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
     if (o.diag_gpu_check) {

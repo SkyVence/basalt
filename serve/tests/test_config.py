@@ -192,6 +192,14 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.shared_words, ["--kv", "int8", "--resident-experts"])
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
+    def test_beside_flags_reach_the_engine_from_config_and_cli(self):
+        _, _, file_words, _ = parse([], {"engine": {"beside-decode-percent": 200, "beside-chunk-tokens": 16384}})
+        self.assertEqual(flag_value(file_words, "--beside-decode-percent"), "200")
+        self.assertEqual(flag_value(file_words, "--beside-chunk-tokens"), "16384")
+        _, _, _, cli_words = parse(["--beside-decode-percent", "0", "--beside-chunk-tokens", "4096"])
+        self.assertEqual(flag_value(cli_words, "--beside-decode-percent"), "0")
+        self.assertEqual(flag_value(cli_words, "--beside-chunk-tokens"), "4096")
+
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())

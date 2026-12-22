@@ -185,6 +185,8 @@
     "cvec-mode": {"enum": ["project", "add"], "description": "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."},
     "cvec-dir": {"type": ["string", "number"], "description": "Flash-Next only. Each layer's own direction, or layer L's everywhere."},
     "prefill": {"type": ["string", "number"], "description": "Flash-Next only. Prompt chunk size."},
+    "beside-chunk-tokens": {"type": ["string", "number"], "description": "Flash-Next and Qwen4-35B-A3B. Tokens of a prompt chunk read while other conversations decode; the running conversations run their windows between chunks. A read shorter than two chunks stays one part. [continuous batching](../architecture/continuous.md#reading-beside-decode-windows)"},
+    "beside-decode-percent": {"type": ["string", "number"], "description": "Time the running conversations get between two prompt chunks, as a percentage of the chunk's time. `0` gives every ready conversation one window. Applies to every model that reads between rounds. Flash-Next and Qwen4-35B-A3B: see `beside-chunk-tokens`."},
     "no-pool": {"type": "boolean", "description": "Skip the CPU expert pool: the GPU-only floor."},
     "dump-mixed": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-final-r": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
