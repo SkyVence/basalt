@@ -21,7 +21,7 @@
 //     kernel's launch floor.
 // --dump FILE writes every read's outputs (all modes, widths and tokens, in a fixed order); --compare FILE checks this
 // build's outputs against such a file bit for bit, so one build's file is the reference for another.
-// The routes past the dispatch come from hc_fp8_mix_internal.hpp.  Exit 77 without an sm_120 GPU.
+// The routes past the dispatch come from hc_fp8_mix_internal.hpp.  Exit 77 without an sm_120 or sm_86 GPU.
 //
 //     build/hc_fp8_mix_ref_parity [--bench] [--reps N] [--dump FILE | --compare FILE]
 #include "../../../../src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"
@@ -532,7 +532,9 @@ void bench(const Dev& d, int reps) {
     std::printf("\nbench: the stream route's kernels alone (parts, inject), us per launch, %d plain back-to-back launches in a "
                 "graph; an empty kernel's floor is %.2f us\n", kN, floor_us);
     std::printf("  T  down hot  up hot  down cold  up cold\n");
-    for (int m = 1; m <= kStreamKernelColumns; ++m) {
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    for (int m = 1; m <= (prop.major < 9 ? TM : kStreamKernelColumns); ++m) {   // below sm_90 the two take every width
         double v[2][2];   // [cold][down, up]
         for (int cold = 0; cold < 2; ++cold) {
             // fill the scratch the up kernel reads with a full read's values
@@ -563,8 +565,9 @@ int main_(int argc, char** argv) {
     }
     int n = 0;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major != 12) {
-        std::printf("hc_fp8_mix_ref_parity: no sm_120 device\n");
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        (prop.major != 12 && !(prop.major == 8 && prop.minor == 6))) {
+        std::printf("hc_fp8_mix_ref_parity: no sm_120 or sm_86 device\n");
         return 77;
     }
     e4m3_init();
