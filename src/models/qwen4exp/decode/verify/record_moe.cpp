@@ -151,10 +151,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
+            const int64_t slot = v8_layer_descs != nullptr ? ((int64_t) lay.max_blob + 15) & ~15ll : (int64_t) lay.blob_bytes(l);
             const bool timed = v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
             if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
-            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (v8_layer_descs != nullptr)
+                fetch_blobs_v8(p_ptr2, p_counts + 2, p_start2, p_dst, v_.ids_, v8_layer_descs,
+                               (int64_t) basalt::kernels::cpu::stq_pair_vec_bytes(g.n_embd, lay.fmt[(size_t) l].n_ff), stage,
+                               slot, cs);
+            else fetch_blobs(p_ptr2, p_counts + 2, stage, slot, (int) per, cs);
+            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, slot, cs);
             if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
         }
         stamp(l, 21);

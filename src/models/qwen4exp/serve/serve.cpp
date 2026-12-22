@@ -68,7 +68,10 @@ int Engine::init_slots() {
     bt_windows = bt_rows = bt_tokens = 0;
     bt_start = Clock::now();
     drive.d.plan = ver.plan_sink();
+    // windows that plan on the host for the link's share: the copies wait for the card's own experts, about this long a layer
+    drive.d.bus_head_us = ver.dm_batch_rows() < ver.dm_rows() ? basalt::core::exp_flag("batch_bus_head_us", 120.0) : 0.0;
     drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+    if (basalt::core::exp_flag("batch_bus_all", 0) != 0) drive.d.pcie_num = 256;   // (a test: the pool gets no expert the bus can carry)
     drive.d.fixed_costs = o.reproducible;
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (Engine::measure_link)

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "verify_kernels_common.cuh"
+#include "basalt/kernels/exl3_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -73,6 +74,23 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
          i += (long long) gridDim.x * blockDim.x) {
         const long long k = i / per, off = i - k * per;
         dst[i] = ((const uint4*) src[k])[off];
+    }
+}
+
+__global__ void fetch_blobs_v8_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                      const int32_t* __restrict__ start, const int32_t* __restrict__ dst_row,
+                                      const int32_t* __restrict__ ids, const Exl3ExpertDesc* __restrict__ descs,
+                                      long long vec_bytes, uint4* __restrict__ dst, long long per) {
+    const long long total = (long long) *n * per;
+    long long cur = -1, len = 0;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long k = i / per, off = i - k * per;
+        if (k != cur) {
+            cur = k;
+            len = ((long long) descs[ids[dst_row[start[k]]]].vec_off + vec_bytes + 15) / 16;
+        }
+        if (off < len) dst[i] = ((const uint4*) src[k])[off];
     }
 }
 

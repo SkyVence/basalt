@@ -180,6 +180,12 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 /// into dst + k * blob_bytes with coalesced 16-byte loads - the PCIe share of a layer's missed experts, staged
 /// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+struct Exl3ExpertDesc;   // kernels/exl3_kernels.hpp
+/// The same for experts of their own sizes (v8): blob k is that of the expert ids[dst[start[k]]], `vec_off` of its
+/// descriptor and `vec_bytes` long, and lands at dst_base + k * stride (a multiple of 16, no smaller than any blob).
+void fetch_blobs_v8(const unsigned long long* src, const int32_t* n, const int32_t* start, const int32_t* dst,
+                    const int32_t* ids, const Exl3ExpertDesc* descs, int64_t vec_bytes, uint8_t* dst_base, int64_t stride,
+                    void* stream);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
 

@@ -65,6 +65,8 @@ struct ExpertLayout {
         }
         return blob_bytes(layer) * (uint64_t) n_expert;
     }
+    /// The layer's mean blob, what a copy of one of its experts takes over a link.
+    uint64_t mean_blob(int64_t layer) const { return n_expert > 0 ? layer_total_bytes(layer) / (uint64_t) n_expert : 0; }
 };
 
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a

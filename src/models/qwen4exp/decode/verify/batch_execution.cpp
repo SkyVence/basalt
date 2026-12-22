@@ -166,7 +166,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
-    const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
+    const bool dm = tail_on() && batch_dm_ && R <= dm_batch_rows();
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact

@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/core/pinned.hpp"
@@ -155,7 +156,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     !(d.peer != nullptr && d.peer->has(d.layers, e))) ++nmiss;
             }
         }
-        const bool pcie_ok = d.pcie_num > 0 && d.src->pcie_layer(d.layers) && !expert_layout().has_per_expert(d.layers);
+        const bool pcie_ok = d.pcie_num > 0 && d.src->pcie_layer(d.layers) &&
+                             (!lay.has_per_expert(d.layers) || stq_pair_supported(lay.gu_type(d.layers, 0)));
         (void) nmiss;
         int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
@@ -176,13 +178,22 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                 mq[nm] = q;
                 mrows[nm] = cnt;
-                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->blob(d.layers, e) != nullptr;
+                const uint8_t* alias = d.src->pinned(d.layers, e) ? d.src->device_alias(d.layers, e) : nullptr;
+                mcopy[nm] = alias != nullptr && ((uintptr_t) alias & 15) == 0 && lay.blob_size(d.layers, e) % 16 == 0;
                 ++nm;
             }
-            const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
+            const double bus_us = (double) lay.mean_blob(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
             uint8_t sel[kMaxWindowEntries];
-            ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
-                                    (int) std::min<int64_t>(P.staging_cap, 64), sel);
+            int cap = (int) std::min<int64_t>(P.staging_cap, 64);
+            double share_cpu = d.cpu_us_expert;
+            if (d.bus_head_us > 0.0 && d.pcie_num < 256) {
+                // the card starts its copies `bus_head_us` after the pool starts (its own resident experts come first), so the
+                // bus takes b of the m misses where cpu (m - b) = head + bus b, and none when the pool is done before that
+                const double b = ((double) nm * d.cpu_us_expert - d.bus_head_us) / (d.cpu_us_expert + bus_us);
+                cap = std::min(cap, std::max(0, (int) b));
+                share_cpu = 1e9;   // the cap decides
+            }
+            ExpertTier::bus_by_rows(mrows, mcopy, nm, share_cpu, bus_us, d.pcie_num >= 256, kGroupMaxEntries, cap, sel);
             for (int j = 0; j < nm; ++j) to_bus[mq[j]] = sel[j];
         }
         for (int q = 0; q < nd; ++q) {
@@ -391,7 +402,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
-    if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);   // (what the pool took a job: a wide window's)
+    if (njobs > 0 && (n_tok > 12 || (d.bus_head_us > 0.0 && n_tok > 1)) && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);   // (what the pool took a job: a wide window's)
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;

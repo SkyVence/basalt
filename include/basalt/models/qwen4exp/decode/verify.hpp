@@ -214,11 +214,14 @@ public:
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
+    /// The widest batch window the device plans. From `bus_rows_` rows up a window plans on the host instead, whose missed
+    /// experts are shared between the CPU pool and the link; the device's tail leaves them all to the pool.
+    int dm_batch_rows() const { return bus_rows_ > 0 ? (std::min)(dm_rows_, bus_rows_ - 1) : dm_rows_; }
     // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
     // Solo uses the device MoE at every valid width; segmented windows also have a device row limit.
     bool loan_cpu_misses(int segmented_rows = 0) const {
         return tail_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
-               (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_rows_));
+               (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_batch_rows()));
     }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
     /// The R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
@@ -513,6 +516,7 @@ private:
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
+    int bus_rows_ = 0;       // batch windows of this many rows or more plan on the host for the link's share (0: none)
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.
     static int plan_rows(const ModelGeometry& g, int64_t k, int max_t);
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan

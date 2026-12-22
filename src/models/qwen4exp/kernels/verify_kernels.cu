@@ -37,6 +37,15 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     check("fetch_blobs");
 }
 
+void fetch_blobs_v8(const unsigned long long* src, const int32_t* n, const int32_t* start, const int32_t* dst,
+                    const int32_t* ids, const Exl3ExpertDesc* descs, int64_t vec_bytes, uint8_t* dst_base, int64_t stride,
+                    void* stream) {
+    if (stride % 16 != 0) { basalt::log::error("basalt", "fetch_blobs_v8: the stride must be a multiple of 16"); std::exit(1); }
+    fetch_blobs_v8_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, start, dst, ids, descs, (long long) vec_bytes,
+                                                                     (uint4*) dst_base, (long long) (stride / 16));
+    check("fetch_blobs_v8");
+}
+
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
     rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes);
     check("rebase_ptrs");
