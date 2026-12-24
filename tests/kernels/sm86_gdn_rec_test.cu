@@ -239,7 +239,8 @@ Buffers make(const Case& c, std::mt19937& rng) {
     b.dt.resize((size_t) HV);
     for (auto& v : b.dt) v = 0.2f * nd(rng);
     b.ssa.resize((size_t) HV);
-    for (auto& v : b.ssa) v = 0.5f + 0.1f * nd(rng);
+    // negative as in the packs, so the state decays: with a growing one FP32 overflows near row 28 of a wide window
+    for (auto& v : b.ssa) v = -0.5f + 0.1f * nd(rng);
     b.z.resize((size_t) c.T * HV * S);
     for (auto& v : b.z) v = nd(rng);
     b.gamma.resize((size_t) S);
@@ -357,8 +358,9 @@ int main() {
     std::printf("sm86_gdn_rec_test: %s, cc %d.%d\n", prop.name, prop.major, prop.minor);
     std::mt19937 rng(31);
 
-    // ---- 1. the values, against the CPU reference, for two window widths and both output gates
-    for (int T : {1, 4}) {
+    // ---- 1. the values, against the CPU reference, for windows up to kSegMaxT rows and past it (a lone slot's wide
+    // drafts take split kernels of their own there) and both output gates
+    for (int T : {1, 4, 16, 17, 32}) {
         for (GdnGate act : {GdnGate::Sigmoid, GdnGate::Silu}) {
             Case c;
             c.T = T;
@@ -380,28 +382,30 @@ int main() {
             const bool untouched = std::memcmp(st.data(), b.state.data(), b.state.size() * sizeof(float)) == 0;
             std::printf("  %-42s %s\n", "the window leaves the state", untouched ? "matches" : "*** WRITTEN ***");
             if (!untouched) ++fails;
-            // the split pair is the same bits: dec_gdn_rec_split writes the raw output, the norm finishes it
-            check("fill", cudaMemset(d.y, 0, (size_t) T * b.c.h_v * S * sizeof(float)));
-            check("fill", cudaMemset(d.yq, 0, (size_t) d.yq_blocks * 36));
-            check("fill", cudaMemset(d.h, 0, (size_t) T * b.c.C * sizeof(float)));
-            check("fill", cudaMemset(d.gate, 0, (size_t) T * b.c.h_v * sizeof(float)));
-            check("fill", cudaMemset(d.beta, 0, (size_t) T * b.c.h_v * sizeof(float)));
-            DecRecArgs as = a;
-            as.o = d.o;
-            as.state_out = nullptr;
-            dec_gdn_rec_split(as, T, nullptr);
-            dec_gdn_rec_norm(as, T, nullptr);
-            check("split", cudaDeviceSynchronize());
-            // bitwise against the one-launch path
-            std::vector<float> y1 = down(d.y, (size_t) T * b.c.h_v * S, true);
-            DecRecArgs av = a;
-            check("fill", cudaMemset(d.y, 0, (size_t) T * b.c.h_v * S * sizeof(float)));
-            dec_gdn_rec(av, T, nullptr);
-            check("rec2", cudaDeviceSynchronize());
-            std::vector<float> y2 = down(d.y, (size_t) T * b.c.h_v * S, true);
-            const bool same = std::memcmp(y1.data(), y2.data(), y1.size() * sizeof(float)) == 0;
-            std::printf("  %-42s %s\n", "split + norm == dec_gdn_rec (bitwise)", same ? "matches" : "*** DIFFER ***");
-            if (!same) ++fails;
+            if (T <= kSegMaxT) {   // the split pair's widest window
+                // the split pair is the same bits: dec_gdn_rec_split writes the raw output, the norm finishes it
+                check("fill", cudaMemset(d.y, 0, (size_t) T * b.c.h_v * S * sizeof(float)));
+                check("fill", cudaMemset(d.yq, 0, (size_t) d.yq_blocks * 36));
+                check("fill", cudaMemset(d.h, 0, (size_t) T * b.c.C * sizeof(float)));
+                check("fill", cudaMemset(d.gate, 0, (size_t) T * b.c.h_v * sizeof(float)));
+                check("fill", cudaMemset(d.beta, 0, (size_t) T * b.c.h_v * sizeof(float)));
+                DecRecArgs as = a;
+                as.o = d.o;
+                as.state_out = nullptr;
+                dec_gdn_rec_split(as, T, nullptr);
+                dec_gdn_rec_norm(as, T, nullptr);
+                check("split", cudaDeviceSynchronize());
+                // bitwise against the one-launch path
+                std::vector<float> y1 = down(d.y, (size_t) T * b.c.h_v * S, true);
+                DecRecArgs av = a;
+                check("fill", cudaMemset(d.y, 0, (size_t) T * b.c.h_v * S * sizeof(float)));
+                dec_gdn_rec(av, T, nullptr);
+                check("rec2", cudaDeviceSynchronize());
+                std::vector<float> y2 = down(d.y, (size_t) T * b.c.h_v * S, true);
+                const bool same = std::memcmp(y1.data(), y2.data(), y1.size() * sizeof(float)) == 0;
+                std::printf("  %-42s %s\n", "split + norm == dec_gdn_rec (bitwise)", same ? "matches" : "*** DIFFER ***");
+                if (!same) ++fails;
+            }
             cudaFree(d.state); cudaFree(d.qkv); cudaFree(d.conv_w); cudaFree(d.x); cudaFree(d.dt); cudaFree(d.ssa);
             cudaFree(d.z); cudaFree(d.gamma); cudaFree(d.wa); cudaFree(d.wb); cudaFree(d.h); cudaFree(d.gate);
             cudaFree(d.beta); cudaFree(d.y); cudaFree(d.state_out); cudaFree(d.o); cudaFree(d.yq);
@@ -427,6 +431,40 @@ int main() {
         const bool same = std::memcmp(y1.data(), y4.data(), y1.size() * sizeof(float)) == 0;
         std::printf("  %-42s %s\n", "row 0 of a 1-row window == row 0 of 4", same ? "matches" : "*** DIFFER ***");
         if (!same) ++fails;
+    }
+    // and the first rows of a wide window are those of a narrow one: the 32-row kernels against the 16-row ones
+    {
+        Case c;
+        c.T = 32;
+        c.h_k = 2;
+        c.h_v = 8;
+        c.C = (2 * c.h_k + c.h_v) * S;
+        Buffers b = make(c, rng);
+        Dev d = upload(b);
+        DecRecArgs a = args_of(b, d);
+        a.state_out = nullptr;
+        dec_gdn_rec(a, 32, nullptr);
+        check("wide", cudaDeviceSynchronize());
+        const std::vector<float> y32 = down(d.y, (size_t) 32 * c.h_v * S, true);
+        for (int n : {1, 16, 17, 31}) {
+            dec_gdn_rec(a, n, nullptr);
+            check("narrow", cudaDeviceSynchronize());
+            const std::vector<float> yn = down(d.y, (size_t) n * c.h_v * S, true);
+            const bool same = std::memcmp(yn.data(), y32.data(), yn.size() * sizeof(float)) == 0;
+            char name[96];
+            std::snprintf(name, sizeof name, "%d rows == the first %d of 32", n, n);
+            std::printf("  %-42s %s\n", name, same ? "matches" : "*** DIFFER ***");
+            if (!same) ++fails;
+        }
+    }
+    {
+        Case c;
+        c.T = 4;
+        c.h_k = 2;
+        c.h_v = 8;
+        c.C = (2 * c.h_k + c.h_v) * S;
+        Buffers b = make(c, rng);
+        Dev d = upload(b);
 
         // ---- 3. the segmented window (the batch path: gates, the split segment kernel, the norm) is each segment's own
         // call bit for bit: two segments of 2 and 3 rows over one table
