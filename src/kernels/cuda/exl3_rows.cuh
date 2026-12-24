@@ -51,6 +51,24 @@ __device__ __forceinline__ void rows_issue_half_ca4(uint32_t (*dst)[32], const u
     rows_cp_async_commit();
 }
 
+// Whether the PAIR1 rows kernels stage their tiles in shared memory a half block ahead (cp.async).  The first half is
+// loaded while the previous kernel of the chain still runs, which needs programmatic dependent launch (sm_90+).  Below
+// it the launch is plain and the staged loop took 214 us a launch against 55 (RTX 3070), so each lane reads its own
+// words from global memory and more blocks share an SM.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+constexpr bool kRowsStaged = false;
+#else
+constexpr bool kRowsStaged = true;
+#endif
+// The blocks per SM the PAIR1 rows kernels' register budget is set for, by warps a block.
+constexpr int pair_rows_blocks(int nwarp) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    return nwarp == 4 ? 8 : (nwarp <= 6 ? 6 : 4);
+#else
+    return nwarp == 4 ? 6 : (nwarp <= 6 ? 4 : 3);
+#endif
+}
+
 struct RowsArgs {
     const unsigned long long* grp_ptr;
     const int32_t* grp_start;
@@ -125,7 +143,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
     const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
     float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
-    if constexpr (N > 0) {
+    if constexpr (N > 0 && kRowsStaged) {
         float* p_rl = &part[0][0];
         if (b0 < b1) {
             if constexpr (!NARROW) {
@@ -231,15 +249,6 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     }
 }
 
-// The decode pair-rows kernels' L2 prefetch preamble: it exists to have the band's lines in flight while the previous
-// kernel of the chain still runs, which needs programmatic dependent launch (sm_90+).  Below sm_90 the launch is plain
-// and the prefetch only re-reads what the loop below reads next.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-constexpr bool PAIR_V8_PREFETCH = false;
-#else
-constexpr bool PAIR_V8_PREFETCH = true;
-#endif
-
 // Up to 8 entries of one expert on one band: each of the block's NWARP warps takes a run of the band's 128-input
 // blocks, and their sums are added in warp order.
 template<int K2, int N, int NWARP, int W = 16>
@@ -288,7 +297,9 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
     const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
     pdl_launch_dependents();
     bool preloaded = false;
-    if constexpr (N > 0) {
+    if constexpr (N > 0 && !kRowsStaged) {
+        (void) lane; (void) b0; (void) b1;
+    } else if constexpr (N > 0) {
         if ((int) by < ng && b0 < b1) {
             const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
             if (a.grp_start[g0] < a.grp_start[g0 + 1]) {
@@ -323,7 +334,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
 }
 
 template<int K2, int N, int NWARP, int W = 16>
-__global__ void __launch_bounds__(32 * NWARP, N > 0 ? (NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3))) : 1)
+__global__ void __launch_bounds__(32 * NWARP, N > 0 ? pair_rows_blocks(NWARP) : 1)
 exl3_rows_kernel(RowsArgs a) {
     __shared__ float part[NWARP][8][16];
     __shared__ uint32_t wsmem[N > 0 ? NWARP : 1][2][4][32];
@@ -506,6 +517,50 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
     const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
     const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    if constexpr (!kRowsStaged) {   // the same sums in the same order as the staged loop below
+        (void) wsmem;
+        (void) preloaded;
+        float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int b = b0; b < b1; ++b) {
+            float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* __restrict__ th = tiles + (size_t) (8 * b + 4 * half) * (size_t) n;
+                uint32_t w[4][LW::NW];
+                uint2 h[4], l[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + (size_t) i * (size_t) n + lw.idx[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                    if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t a[4];
+                    lw.frag(w[i], mult, mask0, mask1, a);
+                    mma16816(dh, a, h[i].x, h[i].y);
+                    if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                }
+            }
+            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
+                if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+            }
+        }
+        float run[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+        if (NARROW && tig >= 2) return;
+        if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
+        if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+        return;
+    }
     float rh[4] = {0.f, 0.f, 0.f, 0.f};
     float* p_rl = &part[0][0];
     if (b0 < b1) {
@@ -600,11 +655,20 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
 
 // Static W18 dispatch for rows-v8 / v8_dev: every admitted W18 rate uses the compile-time LaneWin extractor; the
 // dynamic PairLaneWin loop remains only as an unexpected-rate fallback.
+// Below sm_90 every W18 rate takes the dynamic loop, the same bits: the eleven inlined rates grow the kernel from 31 to
+// 240 KB, past the instruction cache of an RTX 3070, and W16 packs pay for it in every block (167 us a launch, not 55).
 template<int NWARP>
 __device__ __forceinline__ void band_entries_w18_static_dispatch(
     int n, uint32_t mult, uint32_t mask0, uint32_t mask1, const uint32_t* __restrict__ tiles, const ActRef& x,
     int e0, int e1, int n_in, float* __restrict__ om, int n_out, int band, float (*part)[8][16],
     uint32_t (*wsmem)[2][4][32], bool preloaded_first, bool more_groups) {
+    if constexpr (!kRowsStaged) {
+        for (int e = e0; e < e1; e += 8)
+            band_entries_pair_dyn<2, NWARP, 18>(tiles, n, mult, mask0, mask1, x, (size_t) e, min(8, e1 - e), n_in,
+                                                om + (size_t) e * n_out, n_out, band, part, wsmem, false,
+                                                e + 8 < e1 || more_groups);
+        return;
+    }
 #define BASALT_W18R_CASE(N)                                                                                         \
     case N:                                                                                                         \
         for (int e = e0; e < e1; e += 8)                                                                            \
@@ -636,7 +700,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, uns
     const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
     pdl_launch_dependents();
     bool preloaded = false;
-    if ((int) by < a.total_groups && b0 < b1) {
+    if (kRowsStaged && (int) by < a.total_groups && b0 < b1) {
         int bk_i = 0;
         while (bk_i + 1 < a.n_buckets && (int) by >= a.buckets[bk_i].end) ++bk_i;
         const PairV8Bucket& bk0 = a.buckets[bk_i];
@@ -684,7 +748,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, uns
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3))) exl3_pair_rows_v8_kernel(PairV8Args a) {
+__global__ void __launch_bounds__(32 * NWARP, pair_rows_blocks(NWARP)) exl3_pair_rows_v8_kernel(PairV8Args a) {
     __shared__ float part[NWARP][8][16];
     __shared__ uint32_t wsmem[NWARP][2][4][32];
     exl3_pair_rows_v8_stage<NWARP>(a, blockIdx.x, blockIdx.y, part, wsmem);
@@ -715,7 +779,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
     bool preloaded = false;
     const int ng0 = *a.n_groups;
     const int b0p = warp * nb / NWARP, b1p = (warp + 1) * nb / NWARP;
-    if ((int) by < ng0 && b0p < b1p) {
+    if (kRowsStaged && (int) by < ng0 && b0p < b1p) {
         const int e0 = a.grp_start[by];
         if (e0 < a.grp_start[by + 1]) {
             const int ex0 = a.ent_expert_ids[a.ent_dst[e0]];
@@ -772,7 +836,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3))) exl3_pair_rows_v8_dev_kernel(
+__global__ void __launch_bounds__(32 * NWARP, pair_rows_blocks(NWARP)) exl3_pair_rows_v8_dev_kernel(
     PairV8DevArgs a) {
     // CUDA 13.3 spills one register per thread at five warps. Use spare shared memory within the launch bounds.
     if constexpr (NWARP == 5) asm volatile(".pragma \"enable_smem_spilling\";");
