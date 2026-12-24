@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -62,6 +63,7 @@ void PeerExperts::close() {
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
+        if (h_ad_) cudaFreeHost(h_ad_);
         if (go_) cudaFreeHost(go_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
@@ -89,12 +91,17 @@ void PeerExperts::close() {
     marks_made_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
+    h_ad_ = m_ad_ = nullptr;
+    adapters_ = {};
     d_scratch_bytes_ = 0;
     d_q8_ = nullptr;
     stream_ = refill_ = nullptr;
     refill_ev_ = evict_ev_ = nullptr;
     fsrc_ = nullptr;
     rows_map_ = nullptr;
+    p2p_rows_ = nullptr;
+    p2p_join_ = nullptr;
+    p2p_device_ = -1;
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
@@ -135,7 +142,7 @@ void PeerExperts::set_capacity(int64_t entries) { g_cap = std::min<int64_t>(std:
 int64_t PeerExperts::capacity() { return g_cap; }
 
 uint64_t PeerExperts::device_overhead_bytes(int64_t n_embd, int64_t n_ff) {
-    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + sizeof(Meta) +
+    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + kMetaBytes +
            (uint64_t) g_cap * act_row_bytes(n_embd);
 }
 
@@ -202,10 +209,10 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaEventCreateWithFlags(&evict_ev_, cudaEventDisableTiming), "event", err) &&
         ck(cudaHostAlloc((void**) &h_x_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
         ck(cudaHostAlloc((void**) &h_out_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
-        ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
+        ck(cudaHostAlloc(&h_meta_, kMetaBytes, cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
         ck(cudaMalloc((void**) &d_x_, (size_t) g_cap * n_embd * sizeof(float)), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, (size_t) g_cap * n_embd * sizeof(float)), "result", err) &&
-        ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
+        ck(cudaMalloc(&d_meta_, kMetaBytes), "plan", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
@@ -235,11 +242,11 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "read stream", err) &&
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&
-        ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
+        ck(cudaHostAlloc(&h_meta_, kMetaBytes, cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
         ck(cudaHostGetDevicePointer(&meta_map_, h_meta_, 0), "mapped plan", err) &&
         ck(cudaHostAlloc((void**) &go_, 64, cudaHostAllocPortable | cudaHostAllocMapped), "plan word", err) &&
         ck(cudaHostGetDevicePointer((void**) &go_map_, go_, 0), "mapped plan word", err) &&
-        ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
+        ck(cudaMalloc(&d_meta_, kMetaBytes), "plan", err) &&
         ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activation rows", err) &&
@@ -251,6 +258,33 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     d_scratch_bytes_ = scratch;
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
     if (!preload_kernels(err)) { close(); return false; }
+    return true;
+}
+
+bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join) {
+    if (device_ < 0 || dst_device < 0 || dst_device == device_ || dst_rows == nullptr || go_map_ == nullptr ||
+        n_embd_ <= 0 || (n_embd_ & 3) != 0 || armed_)
+        return false;
+    if (((uintptr_t) dst_rows & 15) != 0 || (dst_join != nullptr && ((uintptr_t) dst_join & 3) != 0))
+        return false;
+    if (!can_access_peer(device_, dst_device)) return false;
+    On on(device_);
+    std::string e;
+    if (queued_ && !idle(e)) return false;
+    // Preload the scatter and signal kernels on this device before any share waits behind go_map_.
+    const int32_t* none = (const int32_t*) (go_map_ + 8);
+    const Meta dm(d_meta_, 1);
+    basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none);
+    if (dst_join != nullptr) {
+        basalt::kernels::signal_word_if_nonzero(dst_join, (const uint32_t*) none, stream_);
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    p2p_rows_ = dst_rows;
+    p2p_join_ = dst_join;
+    p2p_device_ = dst_device;
     return true;
 }
 
@@ -337,7 +371,9 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
 
 bool PeerExperts::prepare_for_copy_pump(std::string& err) {
     if (armed_) { err = "peer experts: previous share is still armed before copy pump"; return false; }
-    return !queued_ || idle(err);
+    if (queued_ && !idle(err)) return false;
+    launched_rows_ = 0;
+    return true;
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {
@@ -422,9 +458,9 @@ bool PeerExperts::idle(std::string& err) {
 
 bool PeerExperts::finish(float* out, std::string& err) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (launched_rows_ == 0) return true;
+    if (launched_rows_ == 0 && !queued_) return true;
     if (!idle(err)) return false;
-    if (launched_direct_) { launched_rows_ = 0; return true; }
+    if (launched_direct_ || launched_rows_ == 0) { launched_rows_ = 0; return true; }
     for (size_t r = 0; r < row_of_.size(); ++r)
         std::memcpy(out + (size_t) row_of_[r] * n_embd_, h_out_ + r * n_embd_, (size_t) n_embd_ * sizeof(float));
     launched_rows_ = 0;

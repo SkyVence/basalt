@@ -3,6 +3,7 @@
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
 #include "basalt/model/prefill_yield.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,7 +27,7 @@ struct TestClock {
 
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
-    struct Slot { bool active, stop; };
+    struct Slot { bool active, stop; bool swapped = false; };
     std::vector<Slot> slots = {{true, false}, {false, false}};
     std::deque<std::string> commands = {"BSTOP 0", "BSTOP 1"};
     check(prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
@@ -61,6 +62,19 @@ void prompt_windows() {
           "during a read a queued admission does not hold the running slot's window, and the stop behind it waits");
     slots[0].active = false;
     check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
+    // A swapped-out slot cannot decode until KV room returns; only a pending BSTOP needs a round to cancel it.
+    slots = {{true, false, true}, {false, false, false}};
+    commands.clear();
+    check(!prompt_window_queue(commands, slots) && !prompt_read_queue(commands, slots),
+          "swapped-only active slot: no window ready");
+    commands = {"BSTOP 0"};
+    check(prompt_window_queue(commands, slots) && slots[0].stop && commands.empty(),
+          "a stop for a swapped slot wakes one round to cancel it");
+    check(prompt_read_queue(commands, slots), "a stopped swapped slot stays ready during a read");
+    slots = {{true, false, true}, {true, false, false}};
+    commands.clear();
+    check(prompt_window_queue(commands, slots) && prompt_read_queue(commands, slots),
+          "a runnable slot beside a swapped one still runs windows");
 
     using basalt::program::serve::prompt_decode_windows;
     using basalt::program::serve::prompt_between_min_rows;
@@ -185,6 +199,35 @@ void prompt_windows() {
     }
 }
 
+void tail_window() {
+    using basalt::program::serve::tail_in_first_window;
+    // turn checkpoint at 5 in a prompt of 10 tokens: the tail 5..9 is 5 rows
+    check(tail_in_first_window(5, 5, 9, 10, 5), "tail: tail of exactly rows accepted");
+    check(!tail_in_first_window(5, 5, 9, 10, 4), "tail: rows+1 rejected");
+    check(tail_in_first_window(5, 5, 6, 7, 2), "tail: two-row tail accepted at rows 2");
+    check(!tail_in_first_window(5, 5, 8, 10, 8), "tail: a tail not ending at n-1 rejected");
+    check(!tail_in_first_window(0, 0, 9, 10, 10), "tail: turn_at 0 rejected");
+    check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
+    check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
+    check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+
+    using basalt::program::serve::window_counter;
+    bool counters = true;
+    for (const uint64_t d : {uint64_t(0), uint64_t(7)})
+        for (const int e0 : {0, 4, 15}) counters = counters && window_counter(d, e0) + (uint64_t) e0 == d;
+    check(counters, "a folded row's counter plus its forced rows is the draw index");
+
+    // a prompt of 12 tokens, its tail from 5 folded into one window: the last row sees what plain decode of the last token sees
+    const int32_t prompt[12] = {3, 9, 4, 9, 7, 1, 9, 4, 2, 8, 6, 9};
+    const int n = 12, at = 5, T = n - at, h = 6;
+    int32_t folded[T * h], plain[h];
+    basalt::kernels::penalty_rows(prompt, at, prompt + at, T, h, folded);
+    basalt::kernels::penalty_rows(prompt, n - 1, prompt + n - 1, 1, h, plain);
+    bool same = true;
+    for (int j = 0; j < h; ++j) same = same && folded[(T - 1) * h + j] == plain[j];
+    check(same, "the folded tail's last row counts the history plain decode counts for the last prompt token");
+}
+
 void prompt_yield() {
     using basalt::program::serve::prompt_yield_queue;
     std::deque<std::string> commands = {"PMATCH 9", "BSTOP 2", "BYIELD 3", "QUIT"};
@@ -219,7 +262,7 @@ void prompt_yield() {
     check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
 
     using basalt::program::serve::prompt_first_windows;
-    struct Slot { bool active; int produced; int max_new; bool stop = false; };
+    struct Slot { bool active; int produced; int max_new; bool stop = false; bool swapped = false; };
     std::vector<Slot> slots = {{false, 0, 20}, {true, 0, 64}, {true, 3, 64}};
     int windows = 0;
     const auto ready = [] { return true; };
@@ -347,6 +390,7 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
+    tail_window();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;
@@ -432,6 +476,14 @@ int run_batch_plan_test() {
     check(batch_fair_shares(Rows(20, 3), 16) == Rows(20, 16), "more slots than rows: each may take the cap");
 
     check(batch_groups({8, 8}, 16) == Groups{{0, 1}}, "two halves run as one batch");
+    {
+        Groups g{{0, 1, 2}, {3}, {4, 5}};
+        basalt::program::serve::part_adapted_groups(g, {false, true, false, true, true, true});
+        check(g == Groups{{0, 2}, {1}, {3}, {4, 5}}, "the base model's windows and adapters' never share a group");
+        Groups base{{0, 1}, {2}};
+        basalt::program::serve::part_adapted_groups(base, {false, false, false});
+        check(base == Groups{{0, 1}, {2}}, "without an adapter the groups stay as they are");
+    }
     check(batch_groups({6, 5, 5}, 16) == Groups{{0, 1, 2}}, "three shares run as one batch");
     check(batch_groups({16, 16}, 16) == Groups{{0}, {1}}, "two full windows run one after the other");
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");

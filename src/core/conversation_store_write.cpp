@@ -64,10 +64,10 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
 // The entry of a conversation of `bytes`, not indexed yet: what its indexing allocates, allocated.
 std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const ConversationSource& c, uint64_t bytes) const {
     auto e = std::make_unique<Entry>();
-    e->key = key_of(*c.ids, *c.imgs, c.cvec);
+    e->key = key_of(*c.ids, *c.imgs, c.adapter);
     e->name = snapshot_name(identity_, e->key, c.checkpoints);
     e->bytes = bytes;
-    e->cvec = c.cvec;
+    e->adapter = c.adapter;
     e->ids = *c.ids;
     e->imgs = *c.imgs;
     for (const ConversationCheckpoint* k : c.checkpoints) {
@@ -200,7 +200,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         img.live = {};
     }
     Job job;
-    job.key = key_of(*img.ids, *img.imgs, img.cvec);
+    job.key = key_of(*img.ids, *img.imgs, img.adapter);
     job.name = snapshot_name(identity_, job.key, img.checkpoints);
     job.bytes = img.bytes();
     if (job.bytes > budget_) {   // the eviction after it would remove it again
@@ -348,6 +348,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
 }
 
 void ConversationStore::writer() {
+    // Favor foreground reads while allowing saves to progress on a busy drive.
+    platform::low_priority_thread_io();
     for (;;) {
         std::shared_ptr<Job> job;
         // one write at a time: a write() holds the files until it has finished, and one that waits goes first
@@ -372,9 +374,16 @@ void ConversationStore::writer() {
             busy_ = true;
         }
         std::string why;
+        const char* oom = nullptr;
         uint64_t wrote = 0, whole = 0;
-        const bool ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
-        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
+        bool ok = false;
+        try {
+            ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
+        } catch (const std::bad_alloc&) {
+            ok = false;
+            oom = "conversation store: allocation failed";
+        }
+        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", oom ? oom : why.c_str());
         std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
         active_write_ = nullptr;
@@ -383,7 +392,9 @@ void ConversationStore::writer() {
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
             // dropped while it was being written: the file is nobody's
-            if (ok) basalt::platform::remove_file(dir_ + "/" + job->name);
+            if (ok) {
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+            }
             release_locked(job->held);
         } else if (!ok) {
             for (size_t i = 0; i < entries_.size(); ++i)
@@ -392,33 +403,41 @@ void ConversationStore::writer() {
             ++stats_.dropped;
         } else {
             // the index switches to the file: header and table as written
-            std::string why2;
-            ReadFd rf(dir_ + "/" + job->name);
-            uint64_t file_bytes = 0;
-            std::vector<uint64_t> hashes;
-            if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
-                read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
-                mine->bytes = file_bytes;
-                mine->blocks = job->blocks;
-                mine->check_keys = job->check_keys;
-                mine->refs = std::move(job->held);
-                mine->job.reset();
-                ++stats_.written;
-                over_said_ = false;
-                queue_said_ = false;
-                stats_.whole_bytes += whole;
-            } else {
+            bool indexed = false;
+            try {
+                std::string why2;
+                ReadFd rf(dir_ + "/" + job->name);
+                uint64_t file_bytes = 0;
+                std::vector<uint64_t> hashes;
+                if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
+                    read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
+                    mine->bytes = file_bytes;
+                    mine->blocks = std::move(job->blocks);
+                    mine->check_keys = std::move(job->check_keys);
+                    mine->refs = std::move(job->held);
+                    mine->job.reset();
+                    ++stats_.written;
+                    over_said_ = false;
+                    queue_said_ = false;
+                    stats_.whole_bytes += whole;
+                    indexed = true;
+                }
+            } catch (const std::bad_alloc&) {
+                indexed = false;
+            }
+            if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
-                rf.close();
-                basalt::platform::remove_file(dir_ + "/" + job->name);
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
                 release_locked(job->held);
                 ++stats_.dropped;
             }
         }
-        if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-        evict_locked();
-        unlink_unread_locked();
+        try {
+            if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
+            evict_locked();
+            unlink_unread_locked();
+        } catch (const std::bad_alloc&) {}
         basalt::platform::unlock_file(writer_lock_);
         lk.unlock();
         job.reset();   // its image's RAM is free before a flush returns
@@ -514,7 +533,6 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         }
         h.identity = identity_;
         h.key = key;
-        h.cvec = img.cvec ? 1 : 0;
         std::copy(img.geometry.begin(), img.geometry.end(), h.geometry);
         h.layer_lo = img.layer_lo;
         h.layer_hi = img.layer_hi;
@@ -544,7 +562,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     };
     // the K/V blocks below the tail
     job.blocks.clear();
-    const uint64_t prefix_seed = img.cvec ? 1 : 2;
+    const uint64_t prefix_seed = adapter_seed(img.adapter);
     Xxh64Stream prefix_stream(prefix_seed);
     for (int64_t b = 0; b < nb; ++b) {
         Srcs srcs;
@@ -585,7 +603,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             ck_hashed = c->ids.size();
             h.prefix_key = key_from_ids_hash(ck_stream.digest(), ck_hashed, imgs);
         } else {
-            h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec);
+            h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.adapter);
         }
         h.n_ids = 0;
         h.position = (int64_t) c->ids.size();
@@ -638,7 +656,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     std::copy(img.geometry.begin(), img.geometry.end(), h.geometry);
     h.layer_lo = img.layer_lo;
     h.layer_hi = img.layer_hi;
-    h.cvec = img.cvec ? 1 : 0;
+    h.position = (int64_t) img.adapter;
     h.n_ids = n_ids;
     h.n_imgs = (int64_t) imgs.size();
     h.n_checks = (int64_t) img.checkpoints.size();
