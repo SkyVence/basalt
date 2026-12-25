@@ -62,3 +62,15 @@ during the load, unless `--health-loading 503` asks otherwise.
 
 `reload` is `null` when none waits or runs. An `error` in `last_reload` says why the settings did not load; the `value`s
 are then the previous ones. `seconds` counts the end of the old engine and the load, and is `null` for a model that was not loaded.
+
+## What a gateway does around a reload
+
+1. POST the change and expect `202`. `400` means nothing changed: show its message.
+2. Send new requests to other servers, or let this one hold them. Without a stream, a held request is silent until its answer, so
+   the timeout covers the longest running reply plus the load.
+3. Read `GET /v1/settings` every few seconds until `reload` is `null`, then look at `last_reload.error`. With an error the server runs
+   on the previous settings.
+4. Store a change that should stay in the server's own configuration as well, or the next start of the server undoes it.
+
+On one RTX PRO 4500 with a 32 GB model file in the system's file cache, a reload took 24 to 29 s after the last running reply, and
+33 s when the new settings did not load and the previous ones came back. A file that is not cached is read from the disk first.
