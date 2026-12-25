@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from serve.adapted import base_of, on_replica
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
+from serve.api.speed import SpeedRefused, requested_speed
 from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
@@ -749,8 +750,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                try:
+                    speed = requested_speed(self.headers, bool(shared.api_key), self.svc.speed_limit)
+                except SpeedRefused as e:
+                    return self._json(403, {"error": {"type": "permission_error", "message": str(e)}})
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
+                self.svc.request_ctx.speed = speed
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms

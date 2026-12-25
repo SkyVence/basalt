@@ -275,7 +275,7 @@ class ParallelSlots(test_parallel.ParallelCase):
     def test_windows_of_a_request_in_several_runs_add_up(self):
         e = ProcessEngine("missing-executable", [], lazy=True)
         e.batch = 2
-        carry = [0, 0, 0]
+        carry = [0, 0, 0, 0.0]
         e._parse_done("DONE 1 10 1.0 2.0 length 0 0 0 0 0 0 0 0.0 10 0 1")          # the admission: one window
         e._carry_drafts(carry, False)
         e._bdone_last("BDONE 0 30 stop 9.0 20 40 6".split())                         # the slot: six windows

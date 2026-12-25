@@ -33,6 +33,8 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- `X-Basalt-Speed-Limit` and `X-Basalt-Min-Speed` set [a request's output speed](request-speed.md). Only a server with an
+  API key takes them.
 - A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
   kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
   wins and becomes the pin; a request with no session identity uses the current date each render.

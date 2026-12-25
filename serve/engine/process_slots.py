@@ -132,7 +132,7 @@ class EngineSlots:
         (optional trailing accepted, offered, windows; without them they are unknown, never an earlier run's)."""
         if len(f) < 5 or not isinstance(self.last, dict):
             return
-        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads")}
+        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads", "held_ms")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
@@ -141,30 +141,36 @@ class EngineSlots:
             counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
             if len(f) >= 12 and f[11].isdigit():                  # the lookups whose expert came off the SSD
                 counts.update(file_reads=int(f[11]))
+        if len(f) >= 13:                                             # the time its speed held it back
+            counts.update(held_ms=float(f[12]))
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
     def _carry_drafts(self, carry: list[int], final: bool):
-        """Draft counts and windows of a request that ran in several engine runs (solo, then a slot, ...): the run
+        """Draft counts, windows and held-back time of a request that ran in several engine runs (solo, then a slot, ...): the run
         just read adds to `carry`; at the request's last run `carry` joins its counts."""
         last = self.last
         if not isinstance(last, dict):
             last = {}
         drafts = last.get("drafts_offered") is not None and last.get("drafts_accepted") is not None
-        windows = last.get("windows") is not None
+        windows, held = last.get("windows") is not None, last.get("held_ms") is not None
         if final:
             if drafts:
                 last["drafts_accepted"] += carry[0]
                 last["drafts_offered"] += carry[1]
             if windows:
                 last["windows"] += carry[2]
-            carry[:] = [0, 0, 0]
+            if held:
+                last["held_ms"] += carry[3]
+            carry[:] = [0, 0, 0, 0.0]
         else:
             if drafts:
                 carry[0] += last["drafts_accepted"]
                 carry[1] += last["drafts_offered"]
             if windows:
                 carry[2] += last["windows"]
+            if held:
+                carry[3] += last["held_ms"]
 
     def _note_live(self, line: str):
         """A `PL <position> <total> <ms> <tok/s>` line: the display's position and speed inside a chunk."""

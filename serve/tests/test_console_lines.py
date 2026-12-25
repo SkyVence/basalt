@@ -29,7 +29,7 @@ class Lines(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 9/10,5/9,1/4"),
                          (2, {"windows": 10, "tokens": 25, "hits": 80, "lookups": 100, "offloaded": 20, "files": 3,
-                              "peer": 0, "accept": [(9, 10), (5, 9), (1, 4)]}))
+                              "peer": 0, "held_ms": 0, "accept": [(9, 10), (5, 9), (1, 4)]}))
         self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 9/10 6")[1]["peer"], 6)
         self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 - 6")[1]["peer"], 6)
         self.assertEqual(parse_xslot("XSLOT 0 3 3 0 0 0 0 -")[1]["accept"], [])
@@ -57,7 +57,7 @@ class Lines(unittest.TestCase):
         clk = Clock()
         c = ConsoleLines(clock=clk)
         self.assertFalse(c.feed("T 5"))
-        self.assertEqual(c.slot(0), {"accept_pos": None, "accept_hist": None, "hit": None})
+        self.assertEqual(c.slot(0), {"accept_pos": None, "accept_hist": None, "hit": None, "held_ms": None})
         c.feed("XSLOT 0 10 30 60 90 10 0 8/10,4/8")
         clk.t += 1.0
         c.feed("XSLOT 0 20 60 120 180 20 0 16/20,8/16")
@@ -103,7 +103,7 @@ class Lines(unittest.TestCase):
         self.assertEqual((v["drafts_accepted"], v["drafts_offered"]), (14, 22))   # every run's drafts
         self.assertEqual(c.slot(0)["accept_pos"], [0.5])                     # no start given: the last run
         clk.t += 5
-        self.assertEqual(c.slot(0, since=clk.t - 1), {"accept_pos": None, "accept_hist": None, "hit": None})   # still reading
+        self.assertEqual(c.slot(0, since=clk.t - 1), {"accept_pos": None, "accept_hist": None, "hit": None, "held_ms": None})   # still reading
 
     def test_the_expert_map_fades(self):
         clk = Clock()

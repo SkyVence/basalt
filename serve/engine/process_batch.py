@@ -162,7 +162,7 @@ class EngineBatch:
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
         yield_spent, yield_cost, solo_again = 0, 0, 0   # what giving way cost this read so far, and the time under way
-        carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
+        carry = [0, 0, 0, 0.0]    # draft counts (accepted, offered), windows and held-back ms of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
         self.net_read = None           # ... and the time and tokens of the runs that report a net read

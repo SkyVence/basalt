@@ -47,7 +47,7 @@ class YieldedResumed(unittest.TestCase):
     def test_runs_sum_over_the_request(self):
         e = engine()
         last0 = e.last
-        carry = [0, 0, 0]
+        carry = [0, 0, 0, 0.0]
         first = []
         # run 1: the read gives way (cancel), 400 of the 800 tokens read, 250.0 ms of net read
         e._parse_done("DONE 0 800 300.0 0.0 cancel 0 0 100 0 0 0 0 0.0 400 0 0 250.0")
@@ -96,7 +96,7 @@ class OlderEngine(unittest.TestCase):
     def test_mixed_records_sum_what_was_reported(self):
         e = engine()
         last0 = e.last
-        carry = [0, 0, 0]
+        carry = [0, 0, 0, 0.0]
         first = []
         # run 1 of an older engine (no read time), run 2 of the new one
         e._parse_done("DONE 0 800 300.0 0.0 cancel 0 0 100 0 0 0 0 0.0 400 0 0")

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from serve.api.speed import speed_fields
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.prompt import PromptText
 from serve.util.text import Detokenizer, StopMatcher, stop_strings
@@ -101,7 +102,7 @@ class ServiceRaw:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
-                                  model=self.model)
+                                  model=self.model, **speed_fields(sampling))
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
