@@ -138,13 +138,15 @@ class ServiceStatus:
             if bd and bd[2] >= held.get("at", 0):      # a batch slot's own counts, when newer than a solo request's
                 held.update(accepted=bd[0], offered=bd[1])
             cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
-                if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
+                if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None, "held_ms": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
                    "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
                    "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
                    "started": None, "path": None, "prompt_ms": None,
+                   # the running request's speed limit and minimum, and how long they or another's held it back
+                   "speed_limit": None, "min_speed": None,
                    # the engine's own figures of the slot's current or last request (STATS)
                    **cons}
             if view:
@@ -164,6 +166,8 @@ class ServiceStatus:
                            else None,
                            draft_len=round(win_tokens / windows, 2) if windows else None,
                            started=st.get("started"), path=st.get("path"), prompt_ms=st.get("prompt_ms"),
+                           speed_limit=st.get("speed_limit"), min_speed=st.get("min_speed"),
+                           held_ms=st.get("held_ms") if row.get("held_ms") is None else row["held_ms"],
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
@@ -350,6 +354,7 @@ class ServiceStatus:
             "context": {"native": ctx, "max_positions": ctx,
                         "elastic_kv_ceiling": info.get("elastic_kv_ceiling")},
             "concurrency": {"serving": serving, "requested": requested, **self.scheduler()},
+            "speed_limit": self.speed_limit or None,         # of a request that names none, in output tokens a second
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),

@@ -1,8 +1,9 @@
 """The engine's console lines, sent once the server asks with STATS (src/program/serve/console_stats.hpp), and what
 /slots and /metrics show of them.
 
-    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,... <peer>
-        the counts of the slot's current or last request run, from its start
+    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,... <peer> <held_ms>
+        the counts of the slot's current or last request run, from its start; held_ms the time its speed limit, or
+        another request's minimum speed, held it back
     XMAP <kind> <total> <homes> <routed>,...
         the map's cells (576, or one per pair when fewer): one home digit per cell (0 VRAM, 1 peer card, 2 RAM,
         3 file) and its lookups since the last XMAP line.  kind "experts": a cell is a slice of the model's
@@ -29,7 +30,7 @@ STALE_S = 2.5           # no line for this long: no window runs (a prompt read, 
 RATE_MAP_S = 1.0        # the expert map's lookups a second are over about this many seconds of XMAP lines
 DECAY = 0.85            # a sampled expert's recent lookups fade by this much a second
 
-COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files", "peer")
+COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files", "peer", "held_ms")
 
 GAP_COUNTS = ("window_gpu", "cpu_offload", "kv", "emit", "idle", "command", "other")
 
@@ -40,7 +41,8 @@ def parse_xslot(line: str) -> tuple[int, dict] | None:
     if len(f) < 9 or f[0] != "XSLOT":
         return None
     try:
-        counts = dict(zip(COUNTS, (int(x) for x in f[2:8])), peer=int(f[9]) if len(f) > 9 else 0)
+        counts = dict(zip(COUNTS, (int(x) for x in f[2:8])), peer=int(f[9]) if len(f) > 9 else 0,
+                      held_ms=int(f[10]) if len(f) > 10 else 0)
         accept = [] if f[8] == "-" else [tuple(int(v) for v in p.split("/")) for p in f[8].split(",")]
         return int(f[1]), {**counts, "accept": accept}
     except ValueError:
@@ -209,7 +211,7 @@ class ConsoleLines:
         # a request with no run of its own yet (still waiting or reading) has no figures: not the slot's last request's
         mine = [r for t, r in runs if t >= since] if since is not None else [r for _, r in runs[-1:]]
         if not mine:
-            return {"accept_pos": None, "accept_hist": None, "hit": None}
+            return {"accept_pos": None, "accept_hist": None, "hit": None, "held_ms": None}
         c = {k: sum(r[k] for r in mine) for k in COUNTS}
         n = max(len(r["accept"]) for r in mine)
         c["accept"] = [tuple(sum(r["accept"][j][i] for r in mine if j < len(r["accept"])) for i in (0, 1)) for j in range(n)]
@@ -218,7 +220,7 @@ class ConsoleLines:
         last = int(now)
         hist = [round(by_sec[s], 2) if s in by_sec else None for s in range(last - HISTORY + 1, last + 1)]
         out = {"accept_pos": accept, "accept_hist": hist if any(v is not None for v in hist) else None,
-               "hit": self._hit(c, deltas, now)}
+               "hit": self._hit(c, deltas, now), "held_ms": c["held_ms"]}
         if c["accept"]:     # the drafts a window offers count at each position they reach: their sum is all of them
             out["drafts_accepted"] = sum(a for a, _ in c["accept"])
             out["drafts_offered"] = sum(o for _, o in c["accept"])

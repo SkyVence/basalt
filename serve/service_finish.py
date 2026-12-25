@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 import time
 
+from serve.api.speed import speed_fields
 from serve.service_core import done_line, prompt_tokens_seen, request_timings
 
 
@@ -13,7 +14,7 @@ _COUNTER_GROUPS = (("drafts_offered", "drafts_accepted"), ("hits", "lookups"), (
 class ServiceFinish:
     """Service's request accounting: what a request writes to the status, the totals, the history and the log."""
 
-    def _start_request(self, st, rate, par, wait_key, path, ids, max_new) -> None:
+    def _start_request(self, st, rate, par, wait_key, path, ids, max_new, sampling) -> None:
         """The request leaves the queue and the engine starts reading its prompt."""
         with self.status_lock:
             self.status["queued"] -= 1
@@ -22,6 +23,7 @@ class ServiceFinish:
                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                       window_tokens=None, pass_counts={},
+                      **speed_fields(sampling),
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
                       model=getattr(self.request_ctx, "model", None) or self.model)
@@ -51,6 +53,8 @@ class ServiceFinish:
                 # the pass's windows as the engine counted them over all its runs (solo and slot)
                 st["windows"] = (st.get("windows") or 0) + run_last["windows"]
                 st["window_tokens"] = (st.get("window_tokens") or 0) + pass_tokens
+            if run_last.get("held_ms") is not None:
+                st["held_ms"] = (st.get("held_ms") or 0.0) + run_last["held_ms"]
             if run_last.get("decode_ms") is not None:
                 # a request that took several passes (a thinking budget closed, answer now) decoded in all
                 # of them: its rate is every pass's tokens over every pass's time, not the last pass's
@@ -132,6 +136,9 @@ class ServiceFinish:
             queue_s=admitted - arrived if admitted is not None and kv_refused != "admit" else None,
             kv_refused=kv_refused,
         )
+        held_ms = st["held_ms"] if st.get("held_ms") is not None else last.get("held_ms")
+        speed = {"speed_limit": st.get("speed_limit"), "min_speed": st.get("min_speed"),
+                 "held_ms": round(held_ms, 1) if held_ms is not None else None}
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None
         self.history.append({
@@ -145,16 +152,19 @@ class ServiceFinish:
             "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
             "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
             "ttft_s": round(ttft, 2) if ttft is not None else None,
-            "draft_len": round(dl, 2) if dl is not None else None})
+            "draft_len": round(dl, 2) if dl is not None else None, **speed})
         self._note_best(self.history[-1])
         timings = None
         fresh = getattr(self.engine, "last", None)
         if fresh is not None and fresh is not before:      # a DONE line arrived for this request
             timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
+            if timings and (speed["speed_limit"] or speed["min_speed"] or speed["held_ms"]):
+                timings.update(speed)
             self.last_timings = dict(timings, at=int(time.time())) if timings else None
         self.last_request_at = time.time()
         now = time.time()
         rate = n / max(1e-6, now - ft) if ft else 0.0
         print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
-                        dl, hit_rate, pcie_share, ssd_share), flush=True)
+                        dl, hit_rate, pcie_share, ssd_share, (st.get("speed_limit") or 0, st.get("min_speed") or 0),
+                        held_ms), flush=True)
         return timings

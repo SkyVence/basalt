@@ -79,6 +79,7 @@ from pathlib import Path
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
+from serve.api.speed import SPEED_KEY, engine_keys as speed_keys
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines  # noqa: F401
 from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
@@ -737,6 +738,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.last.update(read_ms=read_ms, read_n=read_n)
             prior_ms, prior_n = self.net_read or (0.0, 0)
             self.net_read = prior_ms + read_ms, prior_n + read_n
+        if len(f) >= 19:                                  # the time its speed limit held the run back
+            self.last.update(held_ms=float(f[18]))
         if REQUEST_LINES:
             self._echo_request()
 
@@ -758,6 +761,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         keys = " clip=1" if sampling.get(CLIP_KEY) else ""
         if sampling.get(ADAPTER_KEY):                   # an adapter entry's request (serve/adapted.py)
             keys += f" adapter={sampling[ADAPTER_KEY]}"
+        keys += speed_keys(sampling.get(SPEED_KEY))
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"

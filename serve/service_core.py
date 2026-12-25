@@ -5,6 +5,7 @@ import collections
 import threading
 import time
 
+from serve.api.speed import SPEED_KEY
 from serve.engine.mock import Engine
 from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
@@ -124,9 +125,11 @@ def spill_of(info: dict) -> dict | None:
 
 def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, cancelled: bool,
               timings: dict | None, ttft: float | None, wall_rate: float, dl: float | None = None,
-              hit: float | None = None, pcie: float | None = None, ssd: float | None = None) -> str:
+              hit: float | None = None, pcie: float | None = None, ssd: float | None = None,
+              speed: tuple[float, float] | None = None, held_ms: float | None = None) -> str:
     """The request's closing log line: slot, prompt (total, cached, read time, read rate), reply (count, rate,
-    drafts accepted, tokens per window), time to the first token, end, expert cache hit and PCIe share.
+    drafts accepted, tokens per window), its speed limit and minimum and how long they held it back, time to the first
+    token, end, expert cache hit and PCIe share.
     `timings` is request_timings(); None when the engine gave no clock."""
     t = timings or {}
     pp = f"pp={prompt_total}/{t.get('cache_n') or 0}c"
@@ -141,6 +144,10 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
         if dl is not None:
             tg += f" dl={dl:.1f}"
     groups = [pp, tg]
+    limit, least = speed or (0, 0)
+    if limit or least or held_ms:
+        groups.append(" ".join(([f"limit={limit:g}t/s"] if limit else []) + ([f"min={least:g}t/s"] if least else [])
+                               + [f"held={(held_ms or 0) / 1000:.1f}s"]))
     if ttft is not None:
         groups.append(f"ttft={ttft:.1f}s")
     groups.append("end=" + ("cancelled" if cancelled or finish == "cancel" else finish))
@@ -354,7 +361,8 @@ class ServiceCore:
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
-        self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request
+        self.request_ctx = threading.local()            # .path, .model, .speed: this request's API path, model name and speed
+        self.speed_limit = 0.0                           # output tokens a second of a request that names no limit (0: none)
         self.slot_last: dict[int, dict] = {}            # per slot: context held and draft counts of its last request
         self.waiting: dict[int, dict] = {}              # single stream: requests waiting for the turn
         self.best: dict[str, dict] = {}                 # fastest whole request of this engine: "decode", "prefill"
@@ -480,6 +488,8 @@ class ServiceCore:
     def with_defaults(self, sampling):
         """The request's sampling with the server's defaults in the fields it leaves out. A greedy request
         (temperature 0) takes no default penalty: its own penalties stay, a preset's would still move its argmax."""
+        if speed := self.request_speed():
+            sampling = {**(sampling or {}), SPEED_KEY: speed}
         if not self.sampling_defaults:
             return sampling
         req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
@@ -488,6 +498,13 @@ class ServiceCore:
         if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
             defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
         return {**defaults, **req_values}
+
+    def request_speed(self) -> tuple[float, float] | None:
+        """This thread's request's (speed limit, minimum speed) in tokens a second, 0 for none of one; None for neither.
+        A request that names no limit has the server's."""
+        limit, least = getattr(self.request_ctx, "speed", None) or (None, 0.0)
+        limit = self.speed_limit if limit is None else limit
+        return (limit, min(least, limit) if limit else least) if limit or least else None
 
     def answer_reserve(self, max_new: int) -> int:
         """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""

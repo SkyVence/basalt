@@ -271,11 +271,21 @@ def _schemas() -> dict:
     }
 
 
+_SPEED_HEADERS = [
+    {"name": "X-Basalt-Speed-Limit", "in": "header", "schema": {"type": "number", "minimum": 0, "maximum": 100000},
+     "description": "the most output tokens a second (0: no limit; absent: the server's default). Needs a server with an API key"},
+    {"name": "X-Basalt-Min-Speed", "in": "header", "schema": {"type": "number", "minimum": 0, "maximum": 100000},
+     "description": "the output tokens a second the other requests make room for, at most the limit. Needs a server with an API key"}]
+
+
 def _paths() -> dict:
     def post(tag, op, desc, req, extra=None):
         out = {"tags": [tag], "summary": desc, "operationId": op,
                "requestBody": {"required": True, "content": {"application/json": {"schema": _ref(req)}}},
                "responses": {"200": {"description": "the answer"}, "400": _err(), "401": _err()}}
+        if op in ("createChatCompletion", "createCompletion", "createMessage", "createResponse", "koboldGenerate",
+                  "koboldGenerateStream"):
+            out["parameters"] = _SPEED_HEADERS
         if extra:
             out.update(extra)
         return out
