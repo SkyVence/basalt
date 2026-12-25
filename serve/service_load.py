@@ -143,7 +143,7 @@ class ServiceLoad:
             print(f"[server] warning: {note}, restarting it{', log ' + log if log else ''}", flush=True)
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
-            self.engine.restart(tries=tries) if tries else self.engine.restart()
+            self._start_engine(tries)
         except EngineStartError as e:                   # a line, not a traceback; the router does not print it again
             print(f"[server] error: {self.model} did not load: {e}", flush=True)
             if e.log:

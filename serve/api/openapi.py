@@ -259,6 +259,10 @@ def _schemas() -> dict:
         "ControlRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the model the control names; one loaded: any name"}},
             "additionalProperties": True},
+        "SettingsRequest": {"type": "object", "required": ["set"], "properties": {
+            "set": {"type": "object", "description": "setting names, as GET /v1/settings lists them, and their values"},
+            "model": {"type": "string", "description": "the model the settings are of; one loaded: left out"}},
+            "additionalProperties": False},
         "PauseRequest": {"type": "object", "properties": {
             "unload": {"type": "boolean",
                        "description": "unload loaded models too. Retry if busy while a request runs or waits"}},
@@ -358,6 +362,15 @@ def _paths() -> dict:
                                 {"requestBody": {"required": False,
                                                  "content": {"application/json": {"schema": _ref("PauseRequest")}}}})},
         "/v1/vram": {"post": post("Control", "setVramReserve", "resize the VRAM reserve", "ControlRequest")},
+        "/v1/settings": {
+            "get": {"tags": ["Control"], "summary": "the settings that change while the server runs", "operationId": "settings",
+                    "parameters": [{"name": "model", "in": "query", "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "each setting's value, and whether a change applies now or reloads"},
+                                  "401": _err(), "404": _err()}},
+            "post": post("Control", "changeSettings", "change settings", "SettingsRequest", {"responses": {
+                "200": {"description": "every setting holds"},
+                "202": {"description": "accepted: the model reloads once its running requests have ended"},
+                "400": _err(), "401": _err(), "403": _err(), "404": _err(), "409": _err()}})},
         "/v1/trace": {"post": post("Control", "traceDump", "write the flight recorder's dump", "ControlRequest")},
         "/v1/cache/clear": {"post": post("Control", "clearCache", "empty the conversation cache", "ControlRequest")},
         "/v1/answer_now": {"post": post("Control", "answerNow", "end a running reply's thinking and answer",
