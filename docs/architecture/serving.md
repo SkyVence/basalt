@@ -9,6 +9,7 @@ pays no indirect call. `Flow::next` returns to command dispatch; `Flow::error` e
 | --- | --- |
 | Lifecycle and shutdown | `runtime.cpp` |
 | Command dispatch and scheduling | `commands.cpp` |
+| Settings a running engine takes (`SET`) | `live_settings.hpp`, `commands.cpp` |
 | Input framing, tokenization and watchdog | `protocol.cpp` |
 | Request order | `request.cpp` |
 | Request keys, token ids and grammar | `request_parse.cpp` |

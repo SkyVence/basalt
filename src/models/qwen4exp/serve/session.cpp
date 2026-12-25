@@ -4,7 +4,6 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "models/qwen4exp/cli/beside_chunk.hpp"
 #include "program/serve/prompt_window.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -878,13 +877,6 @@ int Session::prefill_window_rows() const {
     if (!e_.peer.valid()) return e_.o.beside_chunk_given ? given : kBetweenRows;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready
                ? (e_.o.beside_chunk_given ? given : kBetweenRowsPeer) : 0;
-}
-
-const char* Session::set_beside_chunk_tokens(int tokens) {
-    if (const char* why = cli::beside_chunk_error(tokens, e_.peer.valid())) return why;
-    e_.o.beside_chunk_tokens = tokens;
-    e_.o.beside_chunk_given = true;
-    return nullptr;
 }
 
 int64_t Session::prefill_between_min_rows() const {
