@@ -306,6 +306,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
+    sl.pace.emitted(pace_now(), emitted);
     w.kept = emitted;
     if (w.kept == 0) {
         // Grammar dead-ended on row 0: commit row 0 (the previously emitted token) without emitting the forbidden pick.
@@ -500,9 +501,11 @@ void Runtime::end_slot(int b, const char* fin) {
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
+    sl.pace.settle(pace_now());
+    if (sl.pace.on()) stats.held(b, sl.pace.held * 1000);
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld %.1f\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
+                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files, sl.pace.held * 1000);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
         const auto adapt = slot_session(b).decode_adapt_stats();

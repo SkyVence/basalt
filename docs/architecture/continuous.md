@@ -212,7 +212,8 @@ DeepSeek-V4.1-Flash, whose wide window costs its missed experts' bytes, uses thi
 `SpecPolicy` toggles drafts per slot-count class by measured tokens/ms. A pool admits a slot only with the VRAM for its state
 above the reserve and a few window graphs' room, so the requests past what memory admits wait (BWAIT) instead of failing.
 
-Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no
+Every round runs every ready slot (vLLM's scheduler), but for those [a speed limit or another request's minimum
+speed](../request-speed.md) holds back (`pace.hpp`): each live slot gets a row before any slot gets draft rows, and no
 slot waits for another's turn.
 
 ## The hooks a model provides

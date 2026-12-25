@@ -154,14 +154,18 @@ void SessionRuntime::print_info() {
 bool SessionRuntime::prompt_window_ready() {
     if (halted() || !batch_on()) return false;
     std::lock_guard<std::mutex> lk(in_mu);
-    return prompt_window_queue(in_lines, bs);
+    return prompt_window_queue(in_lines, bs) && pace_wait_ms() == 0;
 }
 
 /// A window during a prompt read, beside a chunk or between two (prompt_read_queue).
-bool SessionRuntime::read_window_ready() {
+/// `held`: slots run, and their speed limits hold them all back.
+bool SessionRuntime::read_window_ready(bool* held) {
     if (halted() || !batch_on()) return false;
     std::lock_guard<std::mutex> lk(in_mu);
-    return prompt_read_queue(in_lines, bs);
+    if (!prompt_read_queue(in_lines, bs)) return false;
+    const bool due = pace_wait_ms() == 0;
+    if (held != nullptr) *held = !due;
+    return due;
 }
 
 // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.

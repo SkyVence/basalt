@@ -8,14 +8,18 @@
 #include "state.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iterator>
+#include <thread>
 
 namespace basalt::program::serve {
 
@@ -207,6 +211,50 @@ bool Runtime::drain_split_pipeline() {
     stats_lookups_end();
     for (size_t k = 0; k < job->slots.size(); ++k)
         if (!slot_window_end(job->slots[k], job->wins[k])) return false;
+    return true;
+}
+
+// A slot that reads its prompt in its windows is never held: only its reply has a speed.
+void Runtime::pace_round(std::vector<int>& ready) {
+    const auto paced = [&](int b) { return bs[(size_t) b].pend.empty(); };
+    if (std::none_of(ready.begin(), ready.end(), [&](int b) { return paced(b) && bs[(size_t) b].pace.on(); })) return;
+    std::vector<Pace*> paces;
+    for (const int b : ready)
+        if (paced(b)) paces.push_back(&bs[(size_t) b].pace);
+    const std::vector<uint8_t> run = pace_rounds.pick(pace_now(), paces);
+    size_t k = 0;
+    std::erase_if(ready, [&](int b) {
+        if (!paced(b) || run[k++]) return false;
+        bs[(size_t) b].gap_armed = false;   // a held window is not a judged gap: the next one starts fresh
+        return true;
+    });
+}
+
+int Runtime::pace_wait_ms() {
+    constexpr double kRoomCheckS = 0.01;   // a slot that waits for KV room asks again this often while the others are held
+    const double now = pace_now();
+    double wait = 1.0;
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        const BSlot& sl = bs[(size_t) b];
+        if (!sl.active) continue;
+        if (sl.stop || pipeline_slot_inflight(b)) return 0;
+        const double own = sl.pend.empty() ? sl.pace.wait(now) : 0.0;
+        if (own <= 0 && slot_ready(b)) return 0;
+        wait = std::min(wait, std::max(own, slot_ready(b) ? 0.0 : kRoomCheckS));
+    }
+    const bool held = std::any_of(bs.begin(), bs.end(), [&](const BSlot& sl) { return sl.active && sl.pace.wait(now) > 0; });
+    return held ? (int) std::ceil(wait * 1000) : 0;
+}
+
+bool Runtime::pace_hold(Pace& pace) {
+    const double due = pace.wait(pace_now());
+    if (due <= 0) return false;
+    pace.hold(pace_now(), true);
+    for (double left = due; left > 0 && !halted(); left = pace.wait(pace_now())) {
+        std::this_thread::sleep_for(std::chrono::duration<double>(std::min(left, 0.005)));
+        basalt::core::progress_beat();
+    }
+    pace.settle(pace_now());
     return true;
 }
 
@@ -410,6 +458,7 @@ bool Runtime::batch_round() {
                 if (!bs[(size_t) b].pend.empty()) any_reading = true;
             }
         }
+        pace_round(avail);
         const auto all_pipe_ok = [&](const std::vector<int>& ss) {
             return !ss.empty() && std::all_of(ss.begin(), ss.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });
         };
@@ -498,6 +547,7 @@ bool Runtime::batch_round() {
             }
         }
     }
+    pace_round(act);
     if (act.empty()) return true;
     lone_round = act.size() == 1;
     const auto all_act_pipe_ok = [&] {

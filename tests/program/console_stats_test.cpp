@@ -38,8 +38,8 @@ void slot_counts() {
     CHECK(a->accepted[0] == 2 && a->accepted[1] == 2 && a->accepted[2] == 0);
     CHECK(a->look.hits == 14 && a->look.lookups == 20 && a->look.offloaded == 5 && a->look.files == 1 && a->look.peer == 4);
     CHECK(c->look.hits == 6 && c->look.lookups == 10 && c->look.offloaded == 3 && c->look.peer == 3 && c->windows == 1);
-    CHECK(s.slot_line(0) == "XSLOT 0 2 6 14 20 5 1 2/2,2/2,0/1 4\n");
-    CHECK(s.slot_line(2) == "XSLOT 2 1 1 6 10 3 0 0/1 3\n");
+    CHECK(s.slot_line(0) == "XSLOT 0 2 6 14 20 5 1 2/2,2/2,0/1 4 0\n");
+    CHECK(s.slot_line(2) == "XSLOT 2 1 1 6 10 3 0 0/1 3 0\n");
     // the lines of the slots that moved, once
     const std::string lines = s.slot_lines();
     CHECK(lines == s.slot_line(0) + s.slot_line(1) + s.slot_line(2) || lines == s.slot_line(0) + s.slot_line(2));
@@ -47,7 +47,11 @@ void slot_counts() {
     // a request starts in slot 0: from zero, and its line goes out
     s.start(0);
     CHECK(s.slot(0)->windows == 0 && s.slot(0)->positions == 0);
-    CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 - 0\n");
+    CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 - 0 0\n");
+    s.held(0, 1500.7);
+    CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 - 0 1500\n");
+    s.held(0, 1500.9);
+    CHECK(s.slot_lines().empty());
     // accepted never above offered, positions past the table clipped
     s.window(0, 70, 80, 71);
     CHECK(s.slot(0)->positions == SlotTally::kPositions && s.slot(0)->accepted[SlotTally::kPositions - 1] == 1);

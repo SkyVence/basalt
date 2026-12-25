@@ -138,6 +138,8 @@ void Runtime::trace_on_gap(const WindowRecord& rec) {
 void Runtime::stats_tick(bool force) {
     gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
+    for (size_t b = 0; b < bs.size(); ++b)
+        if (bs[b].active && bs[b].pace.on()) stats.held((int) b, bs[b].pace.held * 1000);
     std::string out = stats.slot_lines();
     int64_t total = 0;
     std::vector<uint8_t> homes;
@@ -177,6 +179,9 @@ Flow Runtime::dispatch() {
             held = false;                // hold ends as if no line had come
         }
         admit_hold = admit_hold && held;
+        if (!held) {   // every running slot ahead of its speed limit: the next one due, or a line, ends the wait
+            if (const int wait = pace_wait_ms(); wait > 0) held = next_line_within(line, wait) == 1;
+        }
         if (!held && !try_next_line(line)) {
             if (stdin_lost.load()) {
                 if (!drain_split_pipeline()) return Flow::error;
