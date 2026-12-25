@@ -584,6 +584,9 @@ log-colors.doc = {type = "auto, on, or off", default = "`auto`", text = "ANSI co
 lazy.flag = {action = "switch"}
 lazy.help = "start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays"
 lazy.doc = {type = "switch", default = "off", text = "Start unloaded; load on the first request. Drops a sidecar encoder."}
+speed-limit.flag = {value = "TOK/S", type = "speed", default = 0, scope = "entry"}
+speed-limit.help = "the most output tokens a second a request gets when it names no limit itself (0 = none, the default)"
+speed-limit.doc = {type = "tokens a second, 0 to 100000", default = "`0` (none)", text = "The most output tokens a second of a request that names no limit itself. [speed](../request-speed.md)"}
 idle-unload.flag = {value = "SECONDS", type = "float", scope = "entry"}
 idle-unload.help = "unload the model after this many seconds without requests; the next request loads it again"
 idle-unload.doc = {type = "seconds", default = "off", text = "Unload after this long idle. Frees VRAM for other programs."}

@@ -120,6 +120,7 @@
     "gpu-share": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": "number"}}], "description": "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"},
     "fit-max-tokens": {"type": "boolean", "description": "Clamp `max_tokens` to the remaining context instead of a 400."},
     "grammar": {"type": "boolean", "description": "Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400."},
+    "speed-limit": {"type": ["string", "number"], "description": "The most output tokens a second of a request that names no limit itself. [speed](../request-speed.md)"},
     "idle-unload": {"type": ["string", "number"], "description": "Unload after this long idle. Frees VRAM for other programs."},
     "idle-sleep": {"type": ["string", "number"], "description": "Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep)"},
     "temperature": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
