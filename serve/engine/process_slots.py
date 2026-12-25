@@ -346,7 +346,7 @@ class EngineSlots:
         0: do not. `spent`: what the times before cost it. All of them together may cost it its own length again; the
         first is always allowed."""
         with self.slot_cv:
-            if sum(1 for b in self.slot_busy if not b) < free or not self.wait_lens:
+            if self._open_slots() < free or not self.wait_lens:
                 return 0
             shortest = min(e[0] for e in self.wait_lens)
         cost = shortest + self.YIELD_TOKENS
@@ -441,6 +441,17 @@ class EngineSlots:
         with self.slot_cv:
             return self.waiting + len(self.admission)
 
+    def limit_slots(self, most: int) -> None:
+        """New requests take at most `most` slots at once (0: all of them); a request that has one keeps it."""
+        with self.slot_cv:
+            self.slot_limit = most
+            self.slot_cv.notify_all()
+
+    def _open_slots(self) -> int:
+        """The slots a new request may take now (caller holds slot_cv)."""
+        busy = sum(map(bool, self.slot_busy))
+        return min(self.slot_limit or len(self.slot_busy), len(self.slot_busy)) - busy
+
     def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
                   turns=(), prefer: int | None = None) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
@@ -460,7 +471,7 @@ class EngineSlots:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
                 return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
-        if not free:
+        if self._open_slots() < 1:
             return None
 
         cancelled = getattr(self, "slot_cancelled", None)

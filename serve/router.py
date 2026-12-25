@@ -38,6 +38,7 @@ from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
+from serve.router_settings import RouterSettings
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.session_dates import SessionDates
@@ -96,7 +97,7 @@ def load_failure(name: str, e: Exception) -> Exception:
     return (type(e) if isinstance(e, (GpuBusy, EngineStuck)) else EngineDied)(text)
 
 
-class Router(RouterStatus):
+class Router(RouterStatus, RouterSettings):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
@@ -136,6 +137,7 @@ class Router(RouterStatus):
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
+        self.settings_lock = threading.Lock()           # one change of settings at a time, and no reload starts during it
         self._sleep_control = False                     # reject arrivals during an external ownership transition
         self.paused = False                             # POST /pause: new requests are refused until POST /wake
         self._pause_generation = 0
@@ -189,9 +191,9 @@ class Router(RouterStatus):
         return out
 
     def _held_back(self, svc) -> bool:
-        """Whether turns for `svc` wait rather than go: it is not loaded, being unloaded or swapped out, or the first
+        """Whether turns for `svc` wait rather than go: it is not loaded, being unloaded or swapped out, to reload, or the first
         waiting request for a model not loaded, queued before any of its own, needs it gone. Caller holds the lock."""
-        if svc not in self.active or self._unloading is svc:
+        if svc not in self.active or self._unloading is svc or (self.reload and self.reload["svc"] is svc):
             return True
         if self.swap is not None and svc in self.swap["victims"]:
             return True

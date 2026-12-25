@@ -147,6 +147,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    slot_limit = 0                       # the most slots new requests may take (0: all it has)
+    known_ctx = 0                        # the context of its last READY
     ran_slots = 0                        # the requests it ran at once at its last READY; kept across restart()
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
@@ -303,9 +305,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
-        self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
-        self.model_path = flag_value(args, "--model") or ""
-        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
+        self.spawn = (engine_bin, [], cwd, log, env)    # to start it again
+        self.keep_args(args)
         self.log_path = log
 
         # Waiters and their locks belong to the server, including across failed launch attempts.
@@ -325,13 +326,32 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
         self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
         self.cache_lock = threading.Lock()          # one CACHE CLEAR at a time, across a restart
+        self.set_lock = threading.Lock()            # one SET at a time, across a restart
+        self.set_seq = 0                            # the last SET line's number
 
         self._start(lazy=lazy)
 
+    def keep_args(self, args: list[str]) -> None:
+        """The arguments of its next start."""
+        self.spawn = (self.spawn[0], list(args), *self.spawn[2:])
+        self.model_path = flag_value(args, "--model") or ""
+        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
+
+    def reconfigure(self, args: list[str]) -> None:
+        """Other arguments for an engine that is not running: what its last run said of its slots and context is void."""
+        self.keep_args(args)
+        self.ran_slots, self.known_ctx = 0, 0
+        self.configured_ctx = flag_int(args, "--max-context") or 0
+
     @property
     def expected_slots(self) -> int:
-        """The requests it runs at once: its slots once READY; while it starts, those of its last run, before its first
-        the --max-running asked (one by default)."""
+        """The requests it runs at once: its slots, or fewer while `limit_slots` holds some back."""
+        return min(self.own_slots, self.slot_limit or self.own_slots)
+
+    @property
+    def own_slots(self) -> int:
+        """Its slots once READY; while it starts, those of its last run, before its first the --max-running asked (one by
+        default)."""
         if self.batch or self.ran_slots:
             return self.batch or self.ran_slots
         spawn = getattr(self, "spawn", None)

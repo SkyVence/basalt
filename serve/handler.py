@@ -78,6 +78,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/settings": "the settings can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
     "/api/salty/propose": "a config change can be proposed",
@@ -109,7 +110,7 @@ WEB_PATHS = frozenset({
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
-    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+    "/v1/load", "/v1/unload", "/v1/vram", "/v1/settings", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
@@ -528,6 +529,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path == "/v1/status":
                 if self._authorized():
                     self._v1_status()
+            elif path == "/v1/settings":
+                if self._authorized():
+                    self._settings()
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
@@ -715,6 +719,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/settings":
+                    return self._change_settings(req)
                 if path == "/v1/trace":                      # a flight recorder dump (--trace-ring), also mid-decode
                     try:
                         self._json(200, router.trace())

@@ -82,7 +82,35 @@ def page_routes(router, shared):
             startup = {"startup": router.registry.status()} if router.registry is not None else {}
             build = router.build()
             self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
-                             **router.extra_fields()})
+                             **(router.reload_state(router.shown()) if router.services else {}), **router.extra_fields()})
+
+        def _settings(self):
+            """GET /v1/settings[?model=NAME]."""
+            svc = self._settings_model(parse_qs(urlsplit(self.path).query).get("model", [None])[0])
+            if svc is not None:
+                self._json(200, router.settings_of(svc))
+
+        def _change_settings(self, req):
+            """POST /v1/settings {"set": {NAME: VALUE, ...}, "model": NAME}: 200 when all of them hold, 202 when some wait."""
+            if not shared.api_key:
+                return self._json(403, {"error": {"type": "permission_error",
+                                                  "message": "only a server with an API key takes settings"}})
+            asked = req.get("set")
+            if not isinstance(asked, dict) or not asked or set(req) - {"set", "model"}:
+                raise ValueError('send {"set": {NAME: VALUE, ...}}, and "model": NAME beside it with several models')
+            svc = self._settings_model(req.get("model"))
+            if svc is not None:
+                done = router.change_settings(svc, asked)
+                self._json(200 if done else 202, {"status": "ok" if done else "pending", **router.settings_of(svc)})
+
+        def _settings_model(self, name):
+            """The model `name` says, the shown one for none; None once the 404 went out."""
+            if name is not None:
+                router.await_model(name)
+            svc = router.shown() if name is None else router.service_for(name)
+            if svc is None:
+                self._json(404, {"error": {"message": "model not found"}})
+            return svc
 
         def _props(self):
             name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]

@@ -36,6 +36,7 @@ class EngineRun:
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
+        self.set_q: queue.Queue = queue.Queue()         # the SET answers, never a reply line
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
 
@@ -90,7 +91,7 @@ class EngineRun:
 
     def read_output(self, proc, slot_cv):
         lines, log = self.lines, self.log
-        slot_q, prompt_q, trace_q, cache_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q
+        slot_q, prompt_q, trace_q, cache_q, set_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q, self.set_q
         line = None
         try:
             for line in proc.stdout:
@@ -122,6 +123,9 @@ class EngineRun:
                     continue
                 if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
                     cache_q.put(line)
+                    continue
+                if line.startswith("SET "):                 # the answer to SET; never a reply line
+                    set_q.put(line)
                     continue
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
@@ -162,5 +166,6 @@ class EngineRun:
             prompt_q.put(None)
             trace_q.put(None)
             cache_q.put(None)
+            set_q.put(None)
             for q in slot_q:
                 q.put(None)

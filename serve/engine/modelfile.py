@@ -70,6 +70,13 @@ def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
     return {n: mf.read("tokenizer/" + n) for n in TOKENIZER_SECTIONS if "tokenizer/" + n in mf.sections}
 
 
+def chat_identity(mf: ModelFile) -> dict:
+    """What a server builds a model's prompts and replies from: the same in every file of one model."""
+    kv = json.loads(mf.read("meta")).get("gguf_kv") or {}
+    return {"architecture": kv.get("general.architecture"), "chat protocol": chat_protocol(kv),
+            "tokenizer": tokenizer_files(mf), "vision": "vision/mmproj" in mf.sections}
+
+
 def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_exe: str | None = None) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
     ValueError names what is missing."""

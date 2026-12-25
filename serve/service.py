@@ -22,6 +22,7 @@ from serve.service_load import ServiceLoad
 from serve.service_status import ServiceStatus
 from serve.service_prompt import ServicePrompt, continued_reply
 from serve.service_raw import ServiceRaw
+from serve.service_settings import ServiceSettings
 from serve.service_sleep import ServiceSleep
 from serve.service_think import ServiceThink, ThinkWatch, phase_sampling
 from serve.service_turn import ServiceTurn
@@ -35,7 +36,7 @@ UNOPENED = ("between", "header")
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
-class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn, ServiceFinish, ServiceThink,
+class Service(ServiceLoad, ServiceSettings, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn, ServiceFinish, ServiceThink,
               ServiceSleep, ServiceCore):
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""

@@ -419,6 +419,32 @@ class EngineControl:
                     out[k] = int(v) if v.isdigit() else v
                 return out
 
+    SET_WAIT_S = 30.0       # a running engine answers between two windows or prompt reads, a solo one after its reply
+
+    def set_running(self, values: dict) -> bool:
+        """SET: the running engine takes `values` ({flag name: whole number}) between requests and windows, all of them or
+        none. True once it did; False when it has not come to the line in SET_WAIT_S: it takes it at its next gap. ValueError
+        carries its refusal."""
+        run = self._run
+        with self.set_lock:
+            self.set_seq += 1
+            self._send(f"SET {self.set_seq} " + " ".join(f"{k}={v}" for k, v in values.items()), target=(run.proc, run.wlock))
+            deadline = time.monotonic() + self.SET_WAIT_S
+            while (left := deadline - time.monotonic()) > 0:
+                try:
+                    line = run.set_q.get(timeout=left)
+                except queue.Empty:
+                    break
+                if line is None:
+                    raise EngineDied("the engine ended")
+                f = line.split(None, 3)                   # SET <number> OK, or SET <number> ERR <why>
+                if f[1:2] != [str(self.set_seq)]:         # an earlier line's late answer
+                    continue
+                if f[2:3] == ["OK"]:
+                    return True
+                raise ValueError(f[3].strip() if len(f) > 3 else "the engine refused the settings")
+            return False
+
     ENC_TIMEOUT_S = 300.0
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:

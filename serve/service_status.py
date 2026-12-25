@@ -338,9 +338,10 @@ class ServiceStatus:
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
         info = getattr(self.engine, "info", {}) or {}
-        serving = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        slots = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        serving = min(slots, getattr(self.engine, "slot_limit", 0) or slots)    # /v1/settings may hold slots back
         asked = int(info.get("batch_slots_asked") or 0)
-        requested = asked if asked > 0 else serving
+        requested = asked if asked > 0 else slots
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
