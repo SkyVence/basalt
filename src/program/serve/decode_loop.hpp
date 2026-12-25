@@ -36,6 +36,8 @@ Flow Request::decode_loop(B& b) {
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
+    pace.limit = ppl == nullptr ? req_speed_limit : 0;   // alone, no other request takes its speed
+    pace.start(runtime_.pace_now());
     if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(FirstTokenTiming::Setup, d0);
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
@@ -307,6 +309,7 @@ Flow Request::decode_loop(B& b) {
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
+        pace.emitted(runtime_.pace_now(), produced_n - sent0);
         b.window_timing(T, a, from_sfx || from_grammar, round0, tw0, tw1, tw2);
         // the decode gap warnings: judge this window's gap since the last emit, and keep this slot's baselines
         rec.slot = slot_b < 0 ? 0 : slot_b;   // a plain solo GEN has no slot: the ConsoleStats mapping
@@ -355,6 +358,10 @@ Flow Request::decode_loop(B& b) {
         if (eos) { finish = "stop"; break; }
         if (grammar_dead) { finish = "error"; break; }
         b.shed_low();
+        if (pace.on() && produced_n < max_new && runtime_.pace_hold(pace)) {
+            armed = false;   // a wait for the limit is not a judged gap
+            runtime_.stats.held(slot_b, pace.held * 1000);
+        }
         if (runtime_.halted()) { finish = "cancel"; break; }
         x = outv[(size_t) keep - 1];
         p += keep;

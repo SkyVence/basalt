@@ -3,10 +3,11 @@
 // expert map's sample.  Counted on the host from figures the windows already have; written at most twice a second
 // while windows run, and when a request ends.
 //
-//   XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,... <peer>
+//   XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,... <peer> <held_ms>
 //       the counts of the engine run of a request in that slot (the current one, or the last), from its start; the
 //       accepted field has one entry per draft position (1, 2, ...) up to the last one offered, or "-" before any
-//       draft; `peer` is the part of `offloaded` that a second card held
+//       draft; `peer` is the part of `offloaded` that a second card held; `held_ms` how long its speed limit, or
+//       another request's minimum speed, held it back (pace.hpp)
 //   XMAP <kind> <total> <homes> <routed>,...
 //       the map's 576 cells (fewer for fewer pairs; core/expert_map.hpp): kind "experts": each cell a slice of the
 //       `total` (layer, expert) pairs, `homes` one digit per cell (core::ExpertHome, the slowest tier serving over a
@@ -37,6 +38,7 @@ struct SlotTally {
     LookupCounts look;
     int64_t offered[kPositions] = {}, accepted[kPositions] = {};
     int positions = 0;   ///< draft positions offered so far
+    int64_t held_ms = 0;
     bool changed = false;   ///< moved since its last XSLOT line
 };
 
@@ -53,6 +55,12 @@ public:
         SlotTally& t = at(slot);
         t = SlotTally{};
         t.changed = true;
+    }
+    /// The time the request in `slot` was held back so far.
+    void held(int slot, double ms) {
+        SlotTally& t = at(slot);
+        t.changed = t.changed || t.held_ms != (int64_t) ms;
+        t.held_ms = (int64_t) ms;
     }
     /// One decode window of `slot`: `offered` drafts, the first `accepted` of them kept, `tokens` sent.
     void window(int slot, int offered, int accepted, int tokens) {
@@ -113,7 +121,7 @@ public:
         if (t.positions == 0) s += "-";
         for (int j = 0; j < t.positions; ++j)
             s += (j ? "," : "") + std::to_string(t.accepted[j]) + "/" + std::to_string(t.offered[j]);
-        return s + " " + std::to_string(t.look.peer) + "\n";
+        return s + " " + std::to_string(t.look.peer) + " " + std::to_string(t.held_ms) + "\n";
     }
     const SlotTally* slot(int b) const { return b >= 0 && (size_t) b < tally_.size() ? &tally_[(size_t) b] : nullptr; }
 

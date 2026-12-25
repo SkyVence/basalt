@@ -56,6 +56,10 @@ Flow Request::parse() {
     req_reply = -1;         // reply=N: the ids past the first N are the reply this request continues, the server's close tokens included
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
+    // speed_limit=F, min_speed=F: the most tokens a second the reply goes out at, and the speed the other slots make room
+    // for (pace.hpp); 0 = none
+    req_speed_limit = req_min_speed = 0;
+    pace = {};
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
     // the same tokens through the same windows without scoring or writing rows (a timing mode); ppl_force=1
@@ -128,6 +132,8 @@ Flow Request::parse() {
             else if (key == "sm_c") req_smooth_curve = fv;
             else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
             else if (key == "relax") req_relax = fv;
+            else if (key == "speed_limit") req_speed_limit = fv;
+            else if (key == "min_speed") req_min_speed = fv;
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
@@ -191,6 +197,9 @@ Flow Request::parse() {
     }
     else if (!(req_relax >= 0.0f && req_relax <= 1.0f)) bad = "relax: 0..1";
     else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
+    else if (!std::isfinite(req_speed_limit) || req_speed_limit < 0) bad = "speed_limit: a number >= 0";
+    else if (!std::isfinite(req_min_speed) || req_min_speed < 0 || (req_speed_limit > 0 && req_min_speed > req_speed_limit))
+        bad = "min_speed: a number >= 0, at most speed_limit";
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
         return Flow::next;

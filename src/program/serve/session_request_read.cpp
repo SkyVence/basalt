@@ -567,7 +567,8 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
-        if (!failed && rt_.read_window_ready()) {
+        bool held = false;
+        if (!failed && rt_.read_window_ready(&held)) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
@@ -578,6 +579,11 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
             if (!rt_.next_batch_window()) failed = true;
             credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
             basalt::core::progress_beat();
+        } else if (held) {   // until a speed limit lets a slot run, the chunk gets a step's share whenever it has spent one
+            const int64_t step = basalt::model::step_tokens(rt_.last_round_rows);
+            if (basalt::model::beside_waiting().load(std::memory_order_acquire) || credit.load(std::memory_order_acquire) <= step / 4)
+                credit.fetch_add(step);
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         } else {
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
             std::this_thread::sleep_for(std::chrono::microseconds(100));

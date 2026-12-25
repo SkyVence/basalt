@@ -7,6 +7,7 @@
 #include "decode_gaps.hpp"
 #include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
+#include "pace.hpp"
 #include "park_route.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -527,6 +528,7 @@ public:
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
+        Pace pace;                     ///< the request's speed limit and minimum speed
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
@@ -619,6 +621,13 @@ public:
     bool slot_turn_checkpoint(int b);
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
+    /// Takes the slots whose speed limit or another's minimum speed holds them back out of a round's ready slots.
+    void pace_round(std::vector<int>& ready);
+    /// Milliseconds until a speed limit lets a running slot take a round; 0 when one may run now.
+    int pace_wait_ms();
+    /// Waits until a request decoded alone may run its next window, or until it is stopped; true when it waited.
+    bool pace_hold(Pace& pace);
+    static double pace_now() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
@@ -745,6 +754,7 @@ public:
     // BGEN ... more=1: the server has another request waiting for admission, so the next round waits for its lines
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
+    PaceRounds pace_rounds;
     static constexpr int kAdmitHoldMs = 20;
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
     // two do not fit side by side; copy_from_slot restores from it

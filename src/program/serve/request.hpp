@@ -58,6 +58,8 @@ protected:
     bool decode_adapter_on{};      ///< true while req_adapter is active on the session for decode
     std::optional<ConvCheckpoint> neutral_snap{};   ///< neutral prompt snapshot at n - 1 for decode-only restore
     float req_relax{};
+    double req_speed_limit{}, req_min_speed{};
+    Pace pace;   ///< a request decoded alone: its speed limit
     int req_ppl{};
     int req_ppl_t{};
     int req_ppl_score{};   ///< ppl_score=0: force the same windows without scoring or writing rows (a timing mode)
