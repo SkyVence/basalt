@@ -21,7 +21,8 @@ curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" http://
 | `conversation-cache-mib`, `conversation-cache-disk-mib` | reload | as the options; `null`: the default |
 
 `GET` gives each setting as `{"value": ..., "applies": "now" | "reload"}`, with `null` for one left to the engine, and only those
-the model has. Everything in a POST is checked before anything changes, the engine's flags by the model's own rules: one bad
+the model has. `beside-chunk-tokens`, `beside-decode-percent` and `conversation-idle-seconds` take no `null`: to go back, give the
+option's default as a number. Everything in a POST is checked before anything changes, the engine's flags by the model's own rules: one bad
 value is a `400` and changes nothing.
 
 - **They last until the server ends**, also across an unload or a crash of the engine. What should outlast it goes in the
@@ -42,7 +43,8 @@ other slots stays reserved; `max-running` gives it back.
    `max-queue` or `queue-timeout` set, those limits answer it with a `429` or `503`.
 2. The running replies finish. There is no time limit.
 3. The engine ends, which saves its conversations to the disk cache when that is on, and starts with the new settings.
-   Conversations held in VRAM or RAM alone are read again.
+   Read again are those shorter than `conversation-cache-disk-min-tokens`, and all of them after a change of `kv` or `model`,
+   until the old value is back.
 4. The held requests run.
 
 When the engine does not start, the previous settings load again and the held requests run on them. A model that is not loaded
