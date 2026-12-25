@@ -206,6 +206,9 @@ public:
     /// the cache) is not touched, and a conversation dropped here is read again by the turn that would have resumed it.
     /// Answers one `CACHE conversations=N ram_mib=M disk_conversations=K disk_mib=L` line and the `CONV` figures.
     void clear_conversation_cache();
+    /// `SET <number> <flag name>=<n> ...`, between requests and windows (live_settings.hpp): every setting of the line is
+    /// taken, or none. Answers `SET <number> OK` or `SET <number> ERR <why>`.
+    void set_command(const std::string& cmd);
     /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
     /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
     /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the

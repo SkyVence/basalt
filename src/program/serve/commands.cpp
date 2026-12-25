@@ -1,4 +1,5 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "live_settings.hpp"
 #include "park_due.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"
@@ -55,6 +56,20 @@ bool is_request_line(const std::string& line) {
            line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
 }
 }  // namespace
+
+void Runtime::set_command(const std::string& cmd) {
+    LiveSettings set;
+    std::string why = read_live_settings(cmd, set);
+    // the model's check comes last and applies what it accepts: a refused line changes nothing
+    if (why.empty() && set.beside_chunk_tokens)
+        if (const char* refused = slot_session(0).set_beside_chunk_tokens(*set.beside_chunk_tokens)) why = refused;
+    if (why.empty()) {
+        if (set.beside_decode_percent) o.beside_decode_percent = *set.beside_decode_percent;
+        if (set.conversation_idle_seconds) o.conversation_idle_seconds = *set.conversation_idle_seconds;
+    }
+    std::printf("SET %lld %s%s\n", set.seq, why.empty() ? "OK" : "ERR ", why.c_str());
+    std::fflush(stdout);
+}
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
     const uint8_t* p = (const uint8_t*) data;
@@ -287,6 +302,10 @@ Flow Runtime::dispatch() {
     }
     if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
         clear_conversation_cache();
+        return Flow::next;
+    }
+    if (line == "SET" || line.rfind("SET ", 0) == 0) {   // settings of the running engine, between requests and windows
+        set_command(line);
         return Flow::next;
     }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)
