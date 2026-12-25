@@ -15,6 +15,7 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import ROOT, adapters, flag_table
+from serve.api.speed import speed_value
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.config_json import load_config_json, without_comments
@@ -839,6 +840,14 @@ def cost_rate(text: str) -> float:
     return v
 
 
+def speed_limit(text: str) -> float:
+    """argparse type: output tokens a second (0: no limit)."""
+    try:
+        return speed_value("speed-limit", text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"{e}, not {text!r}") from None
+
+
 def video_tokens(text: str) -> int:
     """argparse type: a video's token budget, a whole number from 64 to 262144."""
     try:
@@ -853,7 +862,7 @@ def video_tokens(text: str) -> int:
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
-              "cost": cost_rate, "video-tokens": video_tokens}
+              "cost": cost_rate, "video-tokens": video_tokens, "speed": speed_limit}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 

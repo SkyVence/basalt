@@ -5,7 +5,7 @@ room for. Both come from HTTP headers that only a holder of the server's API key
 
 | Header | Value | Absent |
 |---|---|---|
-| `X-Basalt-Speed-Limit` | the most output tokens a second, `0` to `100000`; `0`: no limit, also where the server has a default | the server's default limit |
+| `X-Basalt-Speed-Limit` | the most output tokens a second, `0` to `100000`; `0`: no limit, also where the server has a default | the server's default, `speed-limit` |
 | `X-Basalt-Min-Speed` | the output tokens a second the other requests make room for; at most the limit | none |
 
 Every generation route takes them: `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses` and the
