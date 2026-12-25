@@ -2,6 +2,7 @@
 // verifier over the slot's own state, its cells and running state, its prompt reads and its drafts.
 #pragma once
 
+#include "models/qwen4exp/cli/beside_chunk.hpp"
 #include "engine.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
@@ -25,7 +26,12 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
-    const char* set_beside_chunk_tokens(int tokens) override;
+    const char* set_beside_chunk_tokens(int tokens) override {
+        if (const char* why = cli::beside_chunk_error(tokens, e_.peer.valid())) return why;
+        e_.o.beside_chunk_tokens = tokens;
+        e_.o.beside_chunk_given = true;
+        return nullptr;
+    }
     // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
